@@ -250,11 +250,22 @@ impl<T: Transport> Client<T> {
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
         let Some(expected) = expected else {
+            // A brain this launch did not start is unverified: read only its
+            // session.created and act on nothing sent before it, as in the
+            // owner path below. A command sent before the handshake is dropped,
+            // never queued.
             while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
-                if let Some(BrainEvent::SessionCreated(c)) = event {
-                    return Ok(c);
-                }
+                let text = match self.t.recv(deadline - Instant::now()) {
+                    Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
+                    Ok(Some(Incoming::Text(t))) => t,
+                    Ok(Some(Incoming::Closed)) => return Err(another_freefall(closed(self.t.close_reason()))),
+                    Err(e) => return Err(another_freefall(e)),
+                };
+                let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
+                    continue;
+                };
+                self.handle(&BrainEvent::SessionCreated(c.clone()))?;
+                return Ok(c);
             }
             return Err("no session.created from the brain".into());
         };

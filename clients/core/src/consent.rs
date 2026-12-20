@@ -366,6 +366,37 @@ mod tests {
     }
 
     #[test]
+    fn only_the_word_drive_is_accepted() {
+        let d = dir("drive-words");
+        let path = d.join(FILE);
+        for answer in ["drive", "DRIVE", "  Drive  ", "\tdrive\t", "drive\r"] {
+            let (mut g, _) = gate(&path, true, &[Some(answer)]);
+            let mut out = Vec::new();
+            g.allow_drive(&mut |l| out.push(l))
+                .unwrap_or_else(|e| panic!("{answer:?}: {e}"));
+            assert_eq!(out, ["consent: drive mode allowed for this run"], "{answer:?}");
+        }
+        for answer in [
+            "",
+            "   ",
+            "drive mode",
+            "drive.",
+            "d rive",
+            "drive!",
+            "yes",
+            "y",
+            "n",
+            "allow drive",
+        ] {
+            let (mut g, _) = gate(&path, true, &[Some(answer)]);
+            let err = g.allow_drive(&mut |_| {}).unwrap_err();
+            assert_eq!(err, "drive mode not allowed: you did not type drive", "{answer:?}");
+        }
+        assert!(!path.exists(), "no answer is ever stored");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_sharing_line_comes_after_the_yes_only() {
         let d = dir("sharing");
         let path = d.join(FILE);

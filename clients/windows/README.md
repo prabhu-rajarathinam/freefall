@@ -64,21 +64,27 @@ batch never runs and held keys are let go.
 
 Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
-non-elevated process's hooks. Click a normal window first, or close the
-terminal running `freefall-windows`. The client says so before the first frame.
+non-elevated process's hooks, and the same applies to Drive input: clicks
+and keys sent to an elevated window can silently do nothing. Click a normal
+window first, or close the terminal running `freefall-windows`. The client
+says so before the first frame.
 
 Drive mode moves the real mouse and types real keys. A real `--mode drive`
-run asks you to type `drive` and press Enter in the terminal, after the
-recipients yes and before the first frame or request: `--yes` accepts the
-recipients only, and the answer is not kept, so every real Drive run asks
-again. `--fake` runs post nothing and do not ask. A brain this client or the
-Start menu entry started grants Drive to that Freefall, as the Mac app does;
-a brain started by hand (`freefall-brain.cmd`) grants it only when its config
-sets `drive_allowed = true`, and without it the run stops with that hint. In
-Private mode, Drive points and keys outside
-the target's window are refused. The drive fixes above are tested with fakes
-on any OS and, on the Windows runner, by `tests/e2e_windows.rs`; run them on
-your desktop and report differences.
+run with `--text` first asks you to type `drive` and press Enter in the
+terminal, before it connects: the brain never hears a Drive consent that was
+not typed. `--yes` accepts the recipients only and the answer is not kept, so
+every such run asks again; then, like any real run, it names the recipients
+and waits for Enter before the first frame. A run without `--text` only
+checks the connection: it asks nothing, claims no Drive and sends no frame.
+`--fake` runs post nothing and do not ask. A brain this client started itself
+(run without `--brain`) grants Drive to that run, as the Mac app does; the
+Start menu entry stays dry-run and its brain serves only its own launcher, so
+close any other Freefall first. A brain started by hand
+(`freefall-brain.cmd`) grants Drive only when its config sets
+`drive_allowed = true`; without it the run stops with that hint. In Private
+mode, Drive points and keys outside the target's window are refused. The
+drive fixes above are tested with fakes on any OS and, on the Windows runner,
+by `tests/e2e_windows.rs`; run them on your desktop and report differences.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
