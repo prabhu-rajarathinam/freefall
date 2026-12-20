@@ -135,6 +135,30 @@ impl Gate {
         output_sharing(&self.sharing, output);
         Ok(())
     }
+
+    /// The extra yes Drive mode needs before the first frame: it moves the
+    /// real mouse and types real keys. Never implied by `--yes` and never kept
+    /// from an earlier run: the user types `drive` on every real Drive run.
+    pub fn allow_drive(&mut self, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        let question = "Drive mode moves your real mouse and types real keys in other apps while this \
+                        run lasts. Pressing Esc twice stops everything. Type drive and press Enter to \
+                        allow it, or anything else to stop: ";
+        let answer = (self.ask)(question);
+        if !answer
+            .as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("drive"))
+        {
+            return Err(match answer {
+                None => "drive mode not allowed: Freefall needs you to type drive before Drive mode can \
+                         move your mouse and type keys, and no one could answer (no terminal). Run it in \
+                         a terminal, or use --mode dry-run or background."
+                    .into(),
+                Some(_) => "drive mode not allowed: you did not type drive".into(),
+            });
+        }
+        output("consent: drive mode allowed for this run".into());
+        Ok(())
+    }
 }
 
 fn output_sharing(sharing: &Option<String>, output: &mut dyn FnMut(String)) {
@@ -308,6 +332,37 @@ mod tests {
         g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap();
         assert!(asked.borrow().is_empty(), "the new yes replaced it");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn drive_needs_the_word_drive_on_every_real_run_even_with_yes() {
+        let d = dir("drive");
+        let path = d.join(FILE);
+        // --yes accepts the recipients, not Drive mode.
+        let (mut g, asked) = gate(&path, true, &[None, Some("yes\n"), Some(" Drive \n")]);
+        let err = g.allow_drive(&mut |_| {}).unwrap_err();
+        assert!(
+            err.starts_with("drive mode not allowed") && err.contains("--mode dry-run"),
+            "{err}"
+        );
+        let err = g.allow_drive(&mut |_| {}).unwrap_err();
+        assert_eq!(err, "drive mode not allowed: you did not type drive");
+        let mut out = Vec::new();
+        g.allow_drive(&mut |l| out.push(l)).unwrap();
+        assert_eq!(out, ["consent: drive mode allowed for this run"]);
+        assert_eq!(asked.borrow().len(), 3);
+        assert!(
+            asked.borrow()[0].contains("moves your real mouse"),
+            "{:?}",
+            asked.borrow()
+        );
+        assert!(asked.borrow()[0].contains("Esc twice"), "{:?}", asked.borrow());
+        // The next run asks again: Drive mode is never remembered.
+        assert!(!path.exists(), "nothing was kept");
+        let (mut g, asked) = gate(&path, true, &[]);
+        assert!(g.allow_drive(&mut |_| {}).is_err());
+        assert_eq!(asked.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

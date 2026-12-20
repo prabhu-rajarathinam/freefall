@@ -33,13 +33,16 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive (moves the real mouse and types real keys;
+on every real run the terminal asks you to type `drive` before the first
+frame, which `--yes` does not answer and which is not kept; `--fake` runs do
+not ask). A brain started by hand grants Drive only when its config sets
+`drive_allowed = true`.
 
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
+freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME|pid:N]
                [--max-width N]
 ```
 

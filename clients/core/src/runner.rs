@@ -60,17 +60,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
+    // Drive (real mouse and keys) is accepted here; a real run asks the user
+    // to type `drive` in the terminal before the first frame
+    // (`consent::Gate::allow_drive`), and `--fake` runs post nothing.
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -82,7 +74,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -215,6 +207,10 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    // A real Drive run asks for its own yes before the first frame or request
+    // (`Gate::allow_drive`); without it the run stops and nothing is sent.
+    // `--fake` runs post nothing and do not ask.
+    cfg.drive_consent = a.mode == Mode::Drive;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -258,6 +254,11 @@ pub fn run_with_output(
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
+        // Drive moves the real mouse and types real keys: a separate yes,
+        // typed on every run (never kept, never implied by --yes).
+        if a.mode == Mode::Drive {
+            gate.allow_drive(&mut output)?;
+        }
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -572,12 +573,21 @@ mod tests {
         path: &std::path::Path,
         answers: &[Option<&str>],
     ) -> (RunHooks, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        real_hooks_with(path, false, answers)
+    }
+
+    /// [`real_hooks`] with `yes` as the gate's `--yes`.
+    fn real_hooks_with(
+        path: &std::path::Path,
+        yes: bool,
+        answers: &[Option<&str>],
+    ) -> (RunHooks, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
         let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = asked.clone();
         let mut answers: Vec<Option<String>> = answers.iter().rev().map(|a| a.map(String::from)).collect();
         let gate = consent::Gate::new(
             Some(path.to_path_buf()),
-            false,
+            yes,
             Box::new(move |q: &str| {
                 log.borrow_mut().push(q.to_string());
                 answers.pop().flatten()
@@ -657,6 +667,66 @@ mod tests {
         assert_eq!(err, "no screen sent: you did not accept");
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_real_drive_run_asks_to_type_drive_before_the_first_frame() {
+        let path = consent_file("drive");
+        let args = |url: &str| {
+            parse_args(&s(&[
+                "--brain",
+                url,
+                "--mode",
+                "drive",
+                "--text",
+                "hi",
+                "--seconds",
+                "5",
+            ]))
+            .unwrap()
+        };
+
+        // --yes accepts the recipients, not Drive mode: without the typed word
+        // no frame and no request go out.
+        let (url, brain) = stub_brain(anthropic_brain());
+        let (hooks, asked) = real_hooks_with(&path, true, &[Some("yes\n")]);
+        let err = run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        let got = brain.join().unwrap();
+        assert_eq!(err, "drive mode not allowed: you did not type drive");
+        assert_eq!(got.frames, 0);
+        assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
+        assert_eq!(asked.borrow().len(), 1);
+        assert!(
+            asked.borrow()[0].contains("moves your real mouse"),
+            "{:?}",
+            asked.borrow()
+        );
+
+        // Typing drive goes ahead (the recipients were accepted on the run
+        // before, so that is not asked again).
+        let (url, brain) = stub_brain(anthropic_brain());
+        let (hooks, asked) = real_hooks(&path, &[Some("drive\n")]);
+        let mut out = Vec::new();
+        run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        assert!(brain.join().unwrap().frames >= 1, "{out:?}");
+        assert!(
+            out.contains(&"consent: drive mode allowed for this run".to_string()),
+            "{out:?}"
+        );
+        assert_eq!(asked.borrow().len(), 1, "only the drive question: {:?}", asked.borrow());
+        assert!(asked.borrow()[0].contains("Type drive"), "{:?}", asked.borrow());
+
+        // The next run asks again: Drive mode is never kept.
+        let (url, brain) = stub_brain(anthropic_brain());
+        let (hooks, asked) = real_hooks(&path, &[]);
+        let err = run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(
+            err.starts_with("drive mode not allowed") && err.contains("no terminal"),
+            "{err}"
+        );
+        assert_eq!(brain.join().unwrap().frames, 0);
+        assert_eq!(asked.borrow().len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -751,14 +821,19 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_is_accepted_with_its_own_consent() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(
+            parse_args(&s(&["--fake", "--mode", "drive", "--text", "hi"]))
+                .unwrap()
+                .mode,
+            Mode::Drive
+        );
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
