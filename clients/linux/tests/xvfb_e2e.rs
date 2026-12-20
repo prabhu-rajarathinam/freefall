@@ -221,6 +221,9 @@ fn xvfb_end_to_end() {
             text: Some("show me a dry run".into()),
             voice: false,
             voice_file: None,
+            live: false,
+            live_provider: None,
+            speak: false,
             mode: Mode::DryRun,
             private: Some("freefall-fixture".into()),
             fake: false,
@@ -240,6 +243,8 @@ fn xvfb_end_to_end() {
             confirm: None,
             confirmations: None,
             draw: None,
+            live: None,
+            on_live: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

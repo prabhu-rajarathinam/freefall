@@ -18,6 +18,7 @@ pub mod confirm;
 pub mod credentials;
 pub mod hotkey;
 pub mod icon;
+pub mod live;
 pub mod login;
 pub mod mode;
 pub mod overlay;

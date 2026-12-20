@@ -34,7 +34,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions"
         | "chatgpt" | "codex" => "OpenAI",
         "anthropic" | "claude" => "Anthropic",
-        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
+        "gemini" | "google" | "gemini-live" | "gemini-duplex" | "interactions" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
@@ -134,6 +134,13 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
 pub fn brain_recipient(brain_url: &str) -> Option<String> {
     let host = host(brain_url.trim());
     (!host.is_empty() && !is_loopback(host)).then(|| format!("the brain at {host}"))
+}
+
+/// Who Live mode streams the screen and the microphone to: the company of the
+/// Live model (`gemini-live:...` is Google, `openai-realtime:...` is OpenAI),
+/// None for the offline `fake:` model or a spec that names no company.
+pub fn live_recipient(spec: &str) -> Option<String> {
+    recipient(spec, &env_base_url)
 }
 
 /// `FREEFALL_<VENDOR>_BASE_URL` from this environment: what a brain
@@ -315,6 +322,21 @@ mod tests {
             recipient("openai-compatible:x", &none).as_deref(),
             Some("the OpenAI-compatible server set in the brain's config")
         );
+    }
+
+    #[test]
+    fn live_streams_go_to_the_live_models_company() {
+        assert_eq!(live_recipient("gemini-live:gemini-live-1").as_deref(), Some("Google"));
+        assert_eq!(
+            live_recipient("gemini-duplex:gemini-live-duplex-1").as_deref(),
+            Some("Google")
+        );
+        assert_eq!(
+            live_recipient("openai-realtime:gpt-realtime-2.1").as_deref(),
+            Some("OpenAI")
+        );
+        assert_eq!(live_recipient("fake:fixture"), None);
+        assert_eq!(live_recipient(""), None);
     }
 
     #[test]

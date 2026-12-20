@@ -57,8 +57,13 @@ pub struct Settings {
     /// How long one task may run, in seconds.
     pub task_seconds: u64,
     /// Spoken replies: read every `say:` reply aloud with the Windows
-    /// built-in voice. Off by default; missing in older files means off.
+    /// built-in voice, and play the Live model's voice. Off by default;
+    /// missing in older files means off.
     pub speak_replies: bool,
+    /// Live mode's model (`gemini-live:<model>` or `openai-realtime:<model>`,
+    /// FREEFALL_LIVE_PROVIDER). Empty: the app's default
+    /// (`gemini-live:gemini-live-1`).
+    pub live_provider: String,
 }
 
 impl Default for Settings {
@@ -75,6 +80,7 @@ impl Default for Settings {
             brain_python: String::new(),
             task_seconds: 120,
             speak_replies: false,
+            live_provider: String::new(),
         }
     }
 }
@@ -105,6 +111,7 @@ impl Settings {
         self.mode = mode::startable(self.mode);
         self.provider = self.provider.trim().to_string();
         self.stt = self.stt.trim().to_string();
+        self.live_provider = self.live_provider.trim().to_string();
         self.private_app = self
             .private_app
             .take()
@@ -124,6 +131,9 @@ impl Settings {
         }
         if !self.stt.is_empty() {
             env.push(("FREEFALL_STT".to_string(), self.stt.clone()));
+        }
+        if !self.live_provider.is_empty() {
+            env.push(("FREEFALL_LIVE_PROVIDER".to_string(), self.live_provider.clone()));
         }
         env
     }
@@ -147,12 +157,12 @@ pub fn key_name(provider: &str) -> Option<&'static str> {
         .to_ascii_lowercase();
     Some(match company.as_str() {
         "anthropic" | "claude" => "ANTHROPIC_API_KEY",
-        "openai" => "OPENAI_API_KEY",
+        "openai" | "openai-realtime" | "realtime" => "OPENAI_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
-        "gemini" | "google" => "GEMINI_API_KEY",
+        "gemini" | "google" | "gemini-live" | "gemini-duplex" => "GEMINI_API_KEY",
         "groq" => "GROQ_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
-        "dashscope" | "qwen" => "DASHSCOPE_API_KEY",
+        "dashscope" | "qwen" | "qwen-omni" => "DASHSCOPE_API_KEY",
         "deepgram" => "DEEPGRAM_API_KEY",
         _ => return None,
     })
@@ -294,6 +304,33 @@ mod tests {
     }
 
     #[test]
+    fn live_provider_round_trips_and_reaches_the_brains_environment() {
+        assert!(Settings::default().live_provider.is_empty());
+        let path = temp("live");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // An older settings file has no live_provider: it loads as empty (the default model).
+        std::fs::write(&path, r#"{"provider":"openai:gpt-5"}"#).unwrap();
+        assert!(Settings::load(&path).live_provider.is_empty());
+        let s = Settings {
+            live_provider: "  openai-realtime:gpt-realtime-2.1  ".into(),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        let back = Settings::load(&path);
+        assert_eq!(back.live_provider, "openai-realtime:gpt-realtime-2.1");
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            stored.contains("\"live_provider\": \"openai-realtime:gpt-realtime-2.1\""),
+            "{stored}"
+        );
+        let env = brain_env(&back, &[("OPENAI_API_KEY".into(), Secret::new("sk-live-test-secret"))]);
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["FREEFALL_LIVE_PROVIDER", "OPENAI_API_KEY"]);
+        assert!(!format!("{env:?}").contains("sk-live-test-secret"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn the_provider_names_its_key() {
         assert_eq!(key_name("anthropic:claude-sonnet-5"), Some("ANTHROPIC_API_KEY"));
         assert_eq!(
@@ -301,6 +338,11 @@ mod tests {
             Some("OPENROUTER_API_KEY")
         );
         assert_eq!(key_name("Gemini:gemini-3"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_name("gemini-live:gemini-live-1"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_name("gemini-live:gemini-4-live"), Some("GEMINI_API_KEY"));
+        assert_eq!(key_name("openai-realtime:gpt-realtime-2.1"), Some("OPENAI_API_KEY"));
+        assert_eq!(key_name("realtime:gpt-realtime"), Some("OPENAI_API_KEY"));
+        assert_eq!(key_name("fake:fixture"), None);
         assert_eq!(key_name("ollama:llava:13b"), None);
         assert_eq!(key_name(""), None);
         for provider in [

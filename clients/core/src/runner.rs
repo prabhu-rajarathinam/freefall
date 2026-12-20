@@ -28,10 +28,11 @@ use crate::backend::Backends;
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
+use crate::live::{self, LiveControls, LiveUpdate};
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, DrawSink, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, DrawSink, UserMonitor, VoiceSink};
 use crate::transport::{Transport, WsTransport};
 use crate::voice;
 
@@ -43,6 +44,14 @@ pub struct Args {
     pub voice: bool,
     /// Send the request from a 16-bit PCM WAV file.
     pub voice_file: Option<String>,
+    /// Live mode: one always-on voice + screen session (no typed or recorded
+    /// request of its own).
+    pub live: bool,
+    /// `live.start` provider spec (`gemini-live:<model>`, `openai-realtime:<model>`);
+    /// None: the brain's own `live_provider`.
+    pub live_provider: Option<String>,
+    /// Ask the brain to send the Live model's voice (`live.start` `speak`).
+    pub speak: bool,
     pub mode: Mode,
     pub private: Option<String>,
     pub fake: bool,
@@ -53,10 +62,10 @@ pub struct Args {
 }
 
 impl Args {
-    /// Whether the run asks the brain something (typed or spoken). Without
-    /// a request a run only checks the connection.
+    /// Whether the run asks the brain something (typed, spoken or Live).
+    /// Without a request a run only checks the connection.
     pub fn has_request(&self) -> bool {
-        self.text.is_some() || self.voice || self.voice_file.is_some()
+        self.text.is_some() || self.voice || self.voice_file.is_some() || self.live
     }
 }
 
@@ -66,6 +75,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         text: None,
         voice: false,
         voice_file: None,
+        live: false,
+        live_provider: None,
+        speak: false,
         mode: Mode::DryRun,
         private: None,
         fake: false,
@@ -80,6 +92,15 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--voice" => a.voice = true,
             "--voice-file" => a.voice_file = Some(value()?),
+            "--live" => a.live = true,
+            "--live-provider" => {
+                let spec = value()?;
+                if spec.trim().is_empty() {
+                    return Err("--live-provider needs a provider spec, for example gemini-live:gemini-live-1".into());
+                }
+                a.live_provider = Some(spec.trim().to_string());
+            }
+            "--speak" => a.speak = true,
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
@@ -103,14 +124,17 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.voice_file.as_ref().is_some_and(|path| path.trim().is_empty()) {
         return Err("--voice-file needs the path of a WAV file".into());
     }
-    let requests = [a.text.is_some(), a.voice, a.voice_file.is_some()];
+    let requests = [a.text.is_some(), a.voice, a.voice_file.is_some(), a.live];
     if requests.iter().filter(|&&r| r).count() > 1 {
-        return Err("--text, --voice and --voice-file each give the request: use only one".into());
+        return Err("--text, --voice, --voice-file and --live each give the request: use only one".into());
+    }
+    if !a.live && (a.live_provider.is_some() || a.speak) {
+        return Err("--live-provider and --speak go with --live".into());
     }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --voice | --voice-file WAV | --live [--live-provider SPEC] [--speak]] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -223,6 +247,41 @@ pub struct RunHooks {
     /// events and draw lines reach the sink. None (the headless clients): no
     /// `draw` capability; draw lines are acknowledged as no-ops.
     pub draw: Option<DrawSink>,
+    /// Live mode's devices and controls. None (the headless CLI's `--live`):
+    /// no microphone, no speaker (Live sees the screen but does not hear you,
+    /// as the README says), no Stop or mute switches. Only read for `--live`.
+    pub live: Option<LiveRunHooks>,
+    /// Live updates for the UI (state, transcript, activity) as they arrive.
+    /// None: only the output lines.
+    pub on_live: Option<LiveListener>,
+}
+
+/// Live updates to the UI, called on the session's worker thread.
+pub type LiveListener = Box<dyn FnMut(&LiveUpdate) + Send>;
+
+/// Opens the speaker for the Live model's voice (`speak` was requested).
+pub type VoiceStart = Box<dyn FnOnce() -> Result<Box<dyn VoiceSink>, String> + Send>;
+
+/// What the app adds to a Live run: the microphone and speaker devices and
+/// the stop and mute switches the window holds.
+pub struct LiveRunHooks {
+    /// Microphone for Live: 24 kHz PCM16 30 ms chunks, opened when Live
+    /// starts and closed as soon as it ends. None: no microphone (headless).
+    pub mic: Option<MicStart>,
+    /// The speaker for the agent's voice. None: voice frames are dropped.
+    pub voice: Option<VoiceStart>,
+    /// Stop (toggle off, Stop, mode change, window close) and mute.
+    pub controls: LiveControls,
+}
+
+impl Default for LiveRunHooks {
+    fn default() -> Self {
+        LiveRunHooks {
+            mic: None,
+            voice: None,
+            controls: LiveControls::new(),
+        }
+    }
 }
 
 /// A microphone recording: 24 kHz PCM16 mono chunks (`voice::CHUNK_BYTES`
@@ -305,6 +364,8 @@ impl RunHooks {
             confirm: None,
             confirmations: None,
             draw: None,
+            live: None,
+            on_live: None,
         }
     }
 }
@@ -315,12 +376,17 @@ enum Request {
     /// A WAV file, already 24 kHz PCM16 chunks.
     Audio(Vec<Vec<u8>>),
     Mic(MicStart, WaitEnter),
+    /// Live mode: one always-on voice + screen session.
+    Live,
 }
 
 /// Read and check the request before connecting: a bad WAV file, or
 /// `--voice` without a microphone or a terminal, stops the run with
 /// nothing asked or sent.
 fn prepare_request(a: &Args, hooks: &mut RunHooks) -> Result<Option<Request>, String> {
+    if a.live {
+        return Ok(Some(Request::Live));
+    }
     if let Some(text) = &a.text {
         return Ok(Some(Request::Text(text.clone())));
     }
@@ -469,8 +535,9 @@ pub fn run_with_output(
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
-    // Don't submit a task the client would abandon at once.
-    if a.has_request() && a.seconds == 0 {
+    // Don't submit a task the client would abandon at once. For Live,
+    // `--seconds 0` means "until stopped" (the desktop app's Live toggle).
+    if a.has_request() && !a.live && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
@@ -528,7 +595,8 @@ pub fn run_with_output(
     // able to draw: only then does session.create advertise `draw`.
     cfg.overlay = hooks.draw.is_some();
     let mut c = Client::new(cfg, t, backends);
-    c.set_user_monitor(hooks.user_events);
+    // Move the monitor out without moving `hooks` (Live still needs it).
+    c.set_user_monitor(std::mem::replace(&mut hooks.user_events, Box::new(Vec::new)));
     if let Some(draw) = hooks.draw.take() {
         c.set_draw_sink(draw);
     }
@@ -556,6 +624,12 @@ pub fn run_with_output(
         // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
+        // Live streams the screen and the microphone to the Live model's
+        // company: name it before Live starts, not only the planner's.
+        if a.live {
+            let spec = a.live_provider.as_deref().unwrap_or(live::DEFAULT_PROVIDER);
+            recipients.extend(disclosure::live_recipient(spec));
+        }
         gate.check(&recipients, &mut output)?;
     }
     let sent = c.capture_once()?;
@@ -566,6 +640,12 @@ pub fn run_with_output(
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
+    }
+    if matches!(request, Request::Live) {
+        let mut printed_says = 0usize;
+        let outcome = run_live(&mut c, a, &mut hooks, &mut printed_says, &mut output);
+        finish_run(&mut c, &mut printed_says, &mut output);
+        return outcome;
     }
     let voice = !matches!(request, Request::Text(_));
     // Replies already printed as they arrived; the rest (if any came in
@@ -578,6 +658,7 @@ pub fn run_with_output(
         }
         Request::Audio(chunks) => Some(send_audio(&mut c, &chunks)?),
         Request::Mic(start, enter) => Some(record(&mut c, start, enter, &mut printed_says, &mut output)?),
+        Request::Live => unreachable!("Live returned above"),
     };
     if let Some(bytes) = audio
         && !c.stopped()
@@ -609,9 +690,15 @@ pub fn run_with_output(
     );
     // The task is over (done, stopped, timed out or failed): its drawings go
     // from the overlay, and the overlay sink hides.
+    finish_run(&mut c, &mut printed_says, &mut output);
+    outcome
+}
+
+/// The end of every run: drawings cleared, held input released (the Drop
+/// does it too, for error paths; this reports what was released), results,
+/// replies, refusal hints and the rest of the session log.
+fn finish_run<T: Transport>(c: &mut Client<T>, printed_says: &mut usize, output: &mut impl FnMut(String)) {
     c.clear_drawings();
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
     let released = c.release_input();
     for r in &c.results {
         output(format!(
@@ -621,7 +708,7 @@ pub fn run_with_output(
             r.error.as_deref().unwrap_or_default()
         ));
     }
-    print_new_says(&c, &mut printed_says, &mut output);
+    print_new_says(c, printed_says, output);
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
     }
@@ -637,7 +724,199 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+}
+
+/// Live mode on an open session (after consent and the first frame):
+///
+/// - sends `live.start` with the provider and whether to speak the voice;
+/// - while `live.state on` holds: streams the microphone's 24 kHz PCM16
+///   chunks as `AudioIn` (continuous, one sequence; paused when muted),
+///   captures and sends a frame every `1 / fps` seconds at the rate the brain
+///   asked for, and answers brain events (commands, confirmations, AX
+///   queries, `say`) through the session as usual; `VoiceOut` frames go to
+///   the speaker sink installed by the session;
+/// - ends at once on Stop ([`LiveControls::stop`]), Esc twice (the session's
+///   monitor), `live.state off` (ended by the brain, or an error such as a
+///   missing key), the time budget (`--seconds`; 0 = until stopped);
+/// - on the way out closes the microphone first, flushes and drops the
+///   speaker (`live.stop`), and when it sent `live.stop` itself reads the
+///   brain's `live.state off` (up to a second) so the caller sees it.
+///
+/// Esc twice, Stop and a live `live.state off` are `Ok`: the user's stop is
+/// not an error. A `live.state off` with an `error` is `Err("Live: <why>")`.
+fn run_live<T: Transport>(
+    c: &mut Client<T>,
+    a: &Args,
+    hooks: &mut RunHooks,
+    printed_says: &mut usize,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let live = hooks.live.take().unwrap_or_default();
+    let controls = live.controls;
+    // The microphone opens now (Live needs it; a missing or blocked
+    // microphone refuses Live before anything is sent) unless no microphone
+    // is hooked (the headless CLI, whose Live sees the screen only).
+    let mic = match live.mic {
+        Some(start) => Some(start().map_err(|e| format!("Live: microphone unavailable: {e}"))?),
+        None => None,
+    };
+    // Spoken replies are opt-in: only when --speak was asked. A speaker that
+    // cannot open is reported once and Live carries on without its voice.
+    if a.speak
+        && let Some(make) = live.voice
+    {
+        match make() {
+            Ok(sink) => c.set_voice_sink(sink),
+            Err(e) => output(format!("speaker: {e} (Live voice is off)")),
+        }
+    }
+    let provider = a.live_provider.clone();
+    if let Err(e) = c.start_live(provider.as_deref(), a.speak) {
+        if let Some(rec) = mic {
+            let _ = (rec.stop)();
+        }
+        c.clear_voice();
+        return Err(e);
+    }
+    output(format!(
+        "live: starting{}",
+        provider.as_ref().map(|p| format!(" {p}")).unwrap_or_default()
+    ));
+    let started = Instant::now();
+    let timeout = (a.seconds > 0).then(|| Duration::from_secs(a.seconds));
+    let mut last_frame: Option<Instant> = Some(Instant::now());
+    let mut ended: Option<Result<(), String>> = None;
+    while ended.is_none() {
+        // One pass of the loop. An error here (a closed connection, a failed
+        // capture) still falls through to the cleanup below, so the
+        // microphone and the speaker are never left running.
+        let tick = (|| -> Result<Option<Result<(), String>>, String> {
+            if controls.stopped() {
+                return Ok(Some(Ok(())));
+            }
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(Some(Ok(())));
+            }
+            if let Some(limit) = timeout
+                && started.elapsed() >= limit
+            {
+                return Ok(Some(Err(TASK_TIMEOUT.into())));
+            }
+            let event = c.pump(Duration::from_millis(10))?;
+            // The microphone streams continuously while Live is on (paused
+            // when muted); the chunks are already 30 ms of 24 kHz PCM16 mono.
+            if let Some(rec) = &mic {
+                for chunk in rec.chunks.try_iter() {
+                    if c.live_active() && !controls.muted() {
+                        c.send_audio(&chunk)?;
+                    }
+                }
+            }
+            // Screen frames at the brain's requested rate, only while Live is on.
+            if c.live_active() && last_frame.is_none_or(|t| t.elapsed() >= live::frame_interval(c.live_fps())) {
+                c.capture_once()?;
+                last_frame = Some(Instant::now());
+            }
+            let Some(event) = event else {
+                return Ok(None);
+            };
+            match event {
+                BrainEvent::LiveState(s) => {
+                    if let Some(listener) = hooks.on_live.as_mut() {
+                        listener(&LiveUpdate::State(s.clone()));
+                    }
+                    if s.on {
+                        output(format!(
+                            "live: on {} ({} fps)",
+                            s.provider.as_deref().unwrap_or("live"),
+                            live::fps(s.fps)
+                        ));
+                        last_frame = Some(Instant::now());
+                    } else if let Some(why) = s.error.as_deref().filter(|e| !e.trim().is_empty()) {
+                        output(format!("live: off: {why}"));
+                        return Ok(Some(Err(format!("Live: {why}"))));
+                    } else {
+                        output("live: off".into());
+                        return Ok(Some(Ok(())));
+                    }
+                }
+                BrainEvent::LiveTranscript(t) => {
+                    if let Some(listener) = hooks.on_live.as_mut() {
+                        listener(&LiveUpdate::Transcript(t.clone()));
+                    }
+                    if t.is_final == Some(true) {
+                        output(format!("live {}: {}", t.role.as_str(), t.text));
+                    }
+                }
+                BrainEvent::LiveActivity(act) => {
+                    if let Some(listener) = hooks.on_live.as_mut() {
+                        listener(&LiveUpdate::Activity(act.clone()));
+                    }
+                }
+                BrainEvent::Say(s) => {
+                    *printed_says += 1;
+                    output(format!("say: {}", s.text));
+                }
+                _ => {}
+            }
+            Ok(None)
+        })();
+        match tick {
+            Ok(Some(r)) => ended = Some(r),
+            Ok(None) => {}
+            Err(e) => ended = Some(Err(e)),
+        }
+    }
+    let mut result = ended.unwrap_or(Ok(()));
+    // Stop everything first: the microphone closes, the speaker is flushed
+    // and dropped, and the brain is told (unless Esc twice already told it
+    // through the input NACK).
+    if let Some(rec) = mic
+        && let Err(e) = (rec.stop)()
+        && result.is_ok()
+    {
+        result = Err(e);
+    }
+    let asked = c.live_wanted() || c.live_active();
+    if let Err(e) = c.stop_live()
+        && result.is_ok()
+    {
+        result = Err(e);
+    }
+    // We sent live.stop: read the brain's live.state off (and the last words)
+    // so the caller and the window see Live end. Esc twice leaves the socket
+    // closing and does not wait.
+    if asked && !c.stopped() && result.is_ok() {
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline && !c.stopped() {
+            match c.pump(Duration::from_millis(10)) {
+                Ok(Some(BrainEvent::LiveState(s))) => {
+                    if let Some(listener) = hooks.on_live.as_mut() {
+                        listener(&LiveUpdate::State(s.clone()));
+                    }
+                    if !s.on {
+                        output("live: off".into());
+                        break;
+                    }
+                }
+                Ok(Some(BrainEvent::LiveTranscript(t))) => {
+                    if let Some(listener) = hooks.on_live.as_mut() {
+                        listener(&LiveUpdate::Transcript(t.clone()));
+                    }
+                }
+                Ok(Some(BrainEvent::LiveActivity(act))) => {
+                    if let Some(listener) = hooks.on_live.as_mut() {
+                        listener(&LiveUpdate::Activity(act.clone()));
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    c.clear_voice();
+    result
 }
 
 /// The Linux client's refusal for `--mode drive`: its backends have not run
@@ -2076,5 +2355,450 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn live_flags_belong_to_live_only() {
+        let a = parse_args(&s(&["--live", "--live-provider", "fake:fixture", "--speak"])).unwrap();
+        assert!(a.live && a.has_request());
+        assert_eq!(a.live_provider.as_deref(), Some("fake:fixture"));
+        assert!(a.speak);
+        let plain = parse_args(&s(&["--live"])).unwrap();
+        assert!(plain.live && plain.live_provider.is_none() && !plain.speak);
+        assert!(parse_args(&s(&["--live", "--text", "hi"])).is_err());
+        assert!(parse_args(&s(&["--live", "--voice"])).is_err());
+        assert!(parse_args(&s(&["--speak", "--text", "hi"])).is_err());
+        assert!(parse_args(&s(&["--live-provider", "fake:x"])).is_err());
+        assert!(parse_args(&s(&["--live", "--live-provider", "  "])).is_err());
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    /// What the Live stub brain received.
+    #[derive(Default)]
+    struct LiveGot {
+        live_start: Option<serde_json::Value>,
+        live_stop: Option<serde_json::Value>,
+        audio_seqs: Vec<u32>,
+        audio_lens: Vec<usize>,
+        audio_bytes: usize,
+        frames: usize,
+        kinds: Vec<String>,
+        nack: Option<serde_json::Value>,
+    }
+
+    /// A WebSocket brain on loopback for Live: answers session.created; on
+    /// live.start answers live.state on (with `fps`) and then a transcript,
+    /// activity and two VoiceOut frames, or live.state off with `refuse`; on
+    /// live.stop answers live.state off. Records what it got.
+    fn live_brain(
+        fps: f64,
+        refuse: Option<&'static str>,
+        voice: &'static [u8],
+    ) -> (String, Arc<Mutex<LiveGot>>, std::thread::JoinHandle<()>) {
+        use crate::live::AUDIO_RATE;
+        use crate::media::{self, MediaKind};
+        use crate::protocol::{LiveActivity, LiveSpeaker, LiveTranscript, encode, ev};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let got = Arc::new(Mutex::new(LiveGot::default()));
+        let seen = got.clone();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut seq = 10u64;
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(bytes) => match media::decode(&bytes).unwrap() {
+                        (MediaKind::ScreenFrame, ..) => seen.lock().unwrap().frames += 1,
+                        (MediaKind::AudioIn, _, n, payload) => {
+                            let mut g = seen.lock().unwrap();
+                            g.audio_seqs.push(n);
+                            g.audio_lens.push(payload.len());
+                            g.audio_bytes += payload.len();
+                        }
+                        (kind, ..) => panic!("the client sent {kind:?}"),
+                    },
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        let mut send =
+                            |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, k: &str, data: serde_json::Value| {
+                                seq += 1;
+                                let _ = ws.send(Message::text(encode(k, Some("s_1"), seq as f64, seq, &data)));
+                            };
+                        match kind.as_str() {
+                            ev::SESSION_CREATE => {
+                                let created = serde_json::json!({"session": "s_1", "brain": "test",
+                                    "provider": "fake:planner", "decider": "local", "stt": "off"});
+                                send(&mut ws, ev::SESSION_CREATED, created);
+                            }
+                            ev::LIVE_START => {
+                                seen.lock().unwrap().live_start = Some(v["data"].clone());
+                                match refuse {
+                                    Some(why) => send(
+                                        &mut ws,
+                                        ev::LIVE_STATE,
+                                        serde_json::json!({"on": false,
+                                            "provider": "gemini-live:gemini-live-1", "error": why}),
+                                    ),
+                                    None => {
+                                        send(
+                                            &mut ws,
+                                            ev::LIVE_STATE,
+                                            serde_json::json!({"on": true,
+                                            "provider": "fake:fixture", "fps": fps, "audio_rate": AUDIO_RATE}),
+                                        );
+                                        send(
+                                            &mut ws,
+                                            ev::LIVE_TRANSCRIPT,
+                                            serde_json::to_value(LiveTranscript {
+                                                role: LiveSpeaker::User,
+                                                text: "open the search field".into(),
+                                                is_final: Some(true),
+                                            })
+                                            .unwrap(),
+                                        );
+                                        send(
+                                            &mut ws,
+                                            ev::LIVE_ACTIVITY,
+                                            serde_json::to_value(LiveActivity {
+                                                who: LiveSpeaker::Agent,
+                                                active: true,
+                                                interrupted: None,
+                                            })
+                                            .unwrap(),
+                                        );
+                                        for part in voice.chunks(voice.len().max(1) / 2 + 1) {
+                                            if part.is_empty() {
+                                                continue;
+                                            }
+                                            seq += 1;
+                                            let frame =
+                                                media::encode(MediaKind::VoiceOut, seq as f64, seq as u32, part);
+                                            let _ = ws.send(Message::binary(frame));
+                                        }
+                                    }
+                                }
+                            }
+                            ev::LIVE_STOP => {
+                                seen.lock().unwrap().live_stop = Some(v["data"].clone());
+                                send(
+                                    &mut ws,
+                                    ev::LIVE_STATE,
+                                    serde_json::json!({"on": false, "provider": "fake:fixture"}),
+                                );
+                            }
+                            ev::INPUT_NACK => {
+                                seen.lock().unwrap().nack = Some(v["data"].clone());
+                                send(
+                                    &mut ws,
+                                    ev::LIVE_STATE,
+                                    serde_json::json!({"on": false, "provider": "fake:fixture"}),
+                                );
+                            }
+                            _ => {}
+                        }
+                        seen.lock().unwrap().kinds.push(kind);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        (url, got, handle)
+    }
+
+    /// A fake microphone whose chunks the test feeds; `stop` closes it.
+    fn live_mic(log: Arc<Mutex<Vec<&'static str>>>) -> (MicStart, mpsc::Sender<Vec<u8>>) {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let start: MicStart = Box::new(move || {
+            log.lock().unwrap().push("mic-open");
+            let log = log.clone();
+            Ok(crate::runner::Recording {
+                chunks: rx,
+                stop: Box::new(move || {
+                    log.lock().unwrap().push("mic-closed");
+                    Ok(())
+                }),
+            })
+        });
+        (start, tx)
+    }
+
+    /// A fake speaker sink that records what was played and when it closed.
+    struct RecordingVoice {
+        played: Arc<Mutex<Vec<u8>>>,
+        flushes: Arc<Mutex<usize>>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl VoiceSink for RecordingVoice {
+        fn write(&mut self, pcm: &[u8]) {
+            self.played.lock().unwrap().extend_from_slice(pcm);
+        }
+        fn clear(&mut self) {
+            *self.flushes.lock().unwrap() += 1;
+        }
+    }
+
+    impl Drop for RecordingVoice {
+        fn drop(&mut self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn live_args(url: &str, seconds: u64) -> Args {
+        parse_args(&s(&[
+            "--fake",
+            "--brain",
+            url,
+            "--live",
+            "--live-provider",
+            "fake:fixture",
+            "--speak",
+            "--seconds",
+            &seconds.to_string(),
+        ]))
+        .unwrap()
+    }
+
+    /// Everything a Live run test observes from outside the worker.
+    struct LiveTest {
+        controls: LiveControls,
+        log: Arc<Mutex<Vec<&'static str>>>,
+        voice: Arc<Mutex<Vec<u8>>>,
+        voice_flushes: Arc<Mutex<usize>>,
+        voice_closed: Arc<std::sync::atomic::AtomicBool>,
+        output: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl LiveTest {
+        fn new() -> LiveTest {
+            LiveTest {
+                controls: LiveControls::new(),
+                log: Arc::new(Mutex::new(Vec::new())),
+                voice: Arc::new(Mutex::new(Vec::new())),
+                voice_flushes: Arc::new(Mutex::new(0)),
+                voice_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                output: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// The hooks of one run and the sender feeding the fake microphone's
+        /// chunks, plus the recording speaker, with this test's controls.
+        fn hooks(&mut self) -> (RunHooks, mpsc::Sender<Vec<u8>>) {
+            let (mic, tx) = live_mic(self.log.clone());
+            let voice = RecordingVoice {
+                played: self.voice.clone(),
+                flushes: self.voice_flushes.clone(),
+                closed: self.voice_closed.clone(),
+            };
+            let hooks = RunHooks {
+                live: Some(LiveRunHooks {
+                    mic: Some(mic),
+                    voice: Some(Box::new(move || Ok(Box::new(voice) as Box<dyn VoiceSink>))),
+                    controls: self.controls.clone(),
+                }),
+                ..RunHooks::fake()
+            };
+            (hooks, tx)
+        }
+
+        fn output(&self) -> Vec<String> {
+            self.output.lock().unwrap().clone()
+        }
+
+        /// Runs the worker on this thread: the hooks are not `Send` (the OS
+        /// monitor and consent gate are not), so a helper thread drives the
+        /// interactions while this thread runs the session.
+        fn run(&self, a: &Args, hooks: RunHooks, drive: impl FnOnce() + Send + 'static) -> Result<(), String> {
+            let driver = std::thread::spawn(drive);
+            let result = run_with_output("freefall-test/0.1", a, fakes::backends(None).0, hooks, |line| {
+                self.output.lock().unwrap().push(line)
+            });
+            driver.join().expect("the test driver panicked");
+            result
+        }
+    }
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn live_streams_mic_chunks_frames_and_voice_then_stops_cleanly() {
+        use crate::voice::CHUNK_BYTES;
+        let voice_pcm: &'static [u8] = &[1, 0, 2, 0, 3, 0, 4, 0];
+        let (url, got, brain) = live_brain(10.0, None, voice_pcm);
+        let mut test = LiveTest::new();
+        let (hooks, mic) = test.hooks();
+        let a = live_args(&url, 10);
+        let (controls, voice, log) = (test.controls.clone(), test.voice.clone(), test.log.clone());
+        let closed = test.voice_closed.clone();
+        let drive_got = got.clone();
+        let driver = move || {
+            // live.start with the provider and speak: true.
+            wait_until("live.start", || drive_got.lock().unwrap().live_start.is_some());
+            assert_eq!(
+                drive_got.lock().unwrap().live_start.clone().unwrap(),
+                serde_json::json!({"provider": "fake:fixture", "speak": true})
+            );
+            // The microphone streams continuously, one sequence, 30 ms chunks.
+            for _ in 0..5 {
+                mic.send(vec![7u8; CHUNK_BYTES]).unwrap();
+            }
+            wait_until("five microphone chunks", || {
+                drive_got.lock().unwrap().audio_seqs.len() >= 5
+            });
+            {
+                let g = drive_got.lock().unwrap();
+                assert_eq!(g.audio_seqs, vec![1, 2, 3, 4, 5], "one continuous audio sequence");
+                assert!(g.audio_lens.iter().all(|n| *n == CHUNK_BYTES), "{:?}", g.audio_lens);
+                assert_eq!(g.audio_bytes, 5 * CHUNK_BYTES);
+            }
+            // Muted: microphone audio pauses, Live stays on; unmuted it resumes.
+            controls.set_muted(true);
+            mic.send(vec![8u8; CHUNK_BYTES]).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(drive_got.lock().unwrap().audio_seqs.len(), 5, "muted: nothing is sent");
+            controls.set_muted(false);
+            mic.send(vec![9u8; CHUNK_BYTES]).unwrap();
+            wait_until("audio after unmute", || drive_got.lock().unwrap().audio_seqs.len() >= 6);
+            assert_eq!(drive_got.lock().unwrap().audio_seqs, vec![1, 2, 3, 4, 5, 6]);
+            // Screen frames at the requested 10 fps while Live is on (one
+            // before live.start for consent, at least two more while on).
+            wait_until("screen frames while Live is on", || {
+                drive_got.lock().unwrap().frames >= 3
+            });
+            // Agent voice reached the speaker; the sink is still open.
+            wait_until("voice at the speaker", || !voice.lock().unwrap().is_empty());
+            assert_eq!(voice.lock().unwrap().as_slice(), voice_pcm);
+            assert!(!closed.load(std::sync::atomic::Ordering::SeqCst));
+
+            // The Live toggle turned off: the run ends, live.stop goes out, the
+            // brain's live.state off is read, and the devices are released.
+            controls.stop();
+            drop(mic);
+        };
+        let result = test.run(&a, hooks, driver);
+        assert_eq!(result, Ok(()), "{:?}", test.output());
+        {
+            let g = got.lock().unwrap();
+            assert_eq!(g.live_stop.as_ref(), Some(&serde_json::json!({})));
+            assert!(g.kinds.iter().any(|k| k == "live.stop"));
+        }
+        drop(got);
+        assert!(
+            test.voice_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "speaker closed"
+        );
+        assert_eq!(*log.lock().unwrap(), ["mic-open", "mic-closed"]);
+        assert_eq!(*test.voice.lock().unwrap(), voice_pcm);
+        let out = test.output();
+        assert!(out.iter().any(|l| l == "live: on fake:fixture (10 fps)"), "{out:?}");
+        assert!(out.iter().any(|l| l == "live: off"), "{out:?}");
+        assert!(out.iter().any(|l| l == "live user: open the search field"), "{out:?}");
+        let _ = brain.join();
+    }
+
+    #[test]
+    fn a_refused_live_start_reports_why_and_releases_the_microphone() {
+        let why = "no Gemini API key (set GEMINI_API_KEY)";
+        let (url, got, brain) = live_brain(1.0, Some(why), &[]);
+        let mut test = LiveTest::new();
+        let (hooks, _mic) = test.hooks();
+        let a = live_args(&url, 10);
+        let result = test.run(&a, hooks, || {});
+        assert_eq!(result, Err(format!("Live: {why}")));
+        {
+            let g = got.lock().unwrap();
+            assert!(g.live_stop.is_none(), "the brain already ended Live: no live.stop");
+            assert!(g.audio_seqs.is_empty(), "no audio after the refusal");
+        }
+        drop(got);
+        assert!(
+            test.voice_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "speaker dropped"
+        );
+        assert_eq!(*test.log.lock().unwrap(), ["mic-open", "mic-closed"]);
+        let out = test.output();
+        assert!(out.iter().any(|l| l == &format!("live: off: {why}")), "{out:?}");
+        let _ = brain.join();
+    }
+
+    #[test]
+    fn esc_twice_ends_live_and_releases_the_microphone_and_speaker() {
+        use crate::safety::{UserEvent, UserEventKind};
+        let voice_pcm: &'static [u8] = &[5, 0, 6, 0];
+        let (url, got, brain) = live_brain(1.0, None, voice_pcm);
+        let mut test = LiveTest::new();
+        let (mut hooks, _mic) = test.hooks();
+        // Once the brain confirmed Live is on, the user presses Esc twice and
+        // the OS monitor reports it on its next poll.
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_on = on.clone();
+        hooks.on_live = Some(Box::new(move |u| {
+            if matches!(u, LiveUpdate::State(s) if s.on) {
+                seen_on.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        let mut presses = 0;
+        hooks.user_events = Box::new(move || {
+            if !on.load(std::sync::atomic::Ordering::SeqCst) || presses >= 2 {
+                return vec![];
+            }
+            presses += 1;
+            vec![esc(1.0 + presses as f64 * 0.2)]
+        });
+        let a = live_args(&url, 10);
+        let result = test.run(&a, hooks, || {});
+        assert_eq!(result, Ok(()), "{:?}", test.output());
+        assert!(
+            test.output().iter().any(|l| l == "live: on fake:fixture (1 fps)"),
+            "{:?}",
+            test.output()
+        );
+        // The NACK is read by the brain thread after the worker returns.
+        wait_until("the escape NACK at the brain", || got.lock().unwrap().nack.is_some());
+        {
+            let g = got.lock().unwrap();
+            // Esc twice is the input NACK with scope escape; the brain ends
+            // Live on it, so the client does not send a second live.stop.
+            assert_eq!(g.nack.as_ref().unwrap()["scope"], "escape");
+            assert!(g.live_stop.is_none(), "Esc twice ends Live through the NACK");
+        }
+        drop(got);
+        assert!(
+            test.voice_closed.load(std::sync::atomic::Ordering::SeqCst),
+            "speaker dropped"
+        );
+        assert_eq!(*test.log.lock().unwrap(), ["mic-open", "mic-closed"]);
+        let out = test.output();
+        assert!(out.iter().any(|l| l == "stopped: Esc pressed twice"), "{out:?}");
+        let _ = brain.join();
     }
 }

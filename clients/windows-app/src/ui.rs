@@ -17,6 +17,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::consent;
+use freefall_client_core::live::LiveUi;
 use freefall_client_core::protocol::{ConfirmRequest, Mode};
 use freefall_client_core::runner;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -85,12 +86,17 @@ const ID_PTT: i32 = 107;
 const ID_REPLY: i32 = 108;
 const ID_LOG: i32 = 109;
 const ID_SETTINGS: i32 = 110;
+const ID_LIVE: i32 = 111;
+const ID_LIVE_MUTE: i32 = 112;
+const ID_LIVE_STATE: i32 = 113;
+const ID_LIVE_TEXT: i32 = 114;
 
 // The tray menu.
 const MENU_SHOW: usize = 1001;
 const MENU_MODE: usize = 1010; // + index in MODES
 const MENU_STOP: usize = 1020;
 const MENU_SETTINGS: usize = 1021;
+const MENU_LIVE: usize = 1022;
 const MENU_QUIT: usize = 1030;
 
 // The settings window.
@@ -110,7 +116,10 @@ const ID_HOTKEY: i32 = 213;
 const ID_BRAIN_URL: i32 = 214;
 const ID_BRAIN_PYTHON: i32 = 215;
 const ID_SPEAK: i32 = 219;
-const ID_CONFIRM_WARN: i32 = 220;
+const ID_CONFIRM_WARN: i32 = 223;
+// Ids must stay unique within the Settings window: ID_STT_CURRENT is 220 and
+// ID_CONFIRM_WARN was moved off 220 for the same reason.
+const ID_LIVE_PROVIDER: i32 = 217;
 const ID_SAVE: i32 = 216;
 const ID_SETTINGS_NOTE: i32 = 218;
 // The speech panel in Settings (right column): the current stt value, the
@@ -185,6 +194,9 @@ struct App {
     stt_status: Option<Result<stt::Status, String>>,
     stt_tx: Sender<SttMsg>,
     stt_rx: Receiver<SttMsg>,
+    /// Live mode as the window shows it (Off, Connecting, Live, Muted,
+    /// Stopped, transcripts, activity); off by default.
+    live: LiveUi,
 }
 
 /// What the speech-model worker reports to the window thread.
@@ -505,6 +517,7 @@ pub fn run(options: Options) -> Result<(), String> {
             stt_status: None,
             stt_tx,
             stt_rx,
+            live: LiveUi::new(),
         })
     });
     if let Some(e) = overlay_error {
@@ -594,7 +607,7 @@ fn register_class(name: PCWSTR, proc_: windows::Win32::UI::WindowsAndMessaging::
 
 fn create_main() -> Result<HWND, String> {
     register_class(MAIN_CLASS, Some(main_proc))?;
-    let (w, h) = (440, 520);
+    let (w, h) = (440, 672);
     // SAFETY: a top-level window of our own class.
     let hwnd = unsafe {
         let mut area = RECT::default();
@@ -652,13 +665,39 @@ fn create_main() -> Result<HWND, String> {
         ID_SETTINGS,
         [296, 85, 120, 26],
     );
+    // Live mode: toggle, mute, state and the latest transcript/activity.
+    control(
+        hwnd,
+        button,
+        "Start Live",
+        tab | BS_PUSHBUTTON as u32,
+        ID_LIVE,
+        [12, 120, 120, 28],
+    );
+    control(
+        hwnd,
+        button,
+        "Mute mic",
+        tab | BS_PUSHBUTTON as u32,
+        ID_LIVE_MUTE,
+        [136, 120, 92, 28],
+    );
+    control(hwnd, label, "Live off", 0, ID_LIVE_STATE, [234, 125, 182, 20]);
+    control(
+        hwnd,
+        label,
+        "Talk while it watches and acts.",
+        0,
+        ID_LIVE_TEXT,
+        [12, 152, 404, 38],
+    );
     control(
         hwnd,
         edit,
         "",
         tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
         ID_TASK,
-        [12, 122, 404, 26],
+        [12, 196, 404, 26],
     );
     control(
         hwnd,
@@ -666,7 +705,7 @@ fn create_main() -> Result<HWND, String> {
         "Send",
         tab | BS_DEFPUSHBUTTON as u32,
         ID_SEND,
-        [12, 156, 90, 30],
+        [12, 230, 90, 30],
     );
     control(
         hwnd,
@@ -674,7 +713,7 @@ fn create_main() -> Result<HWND, String> {
         "Stop",
         tab | BS_PUSHBUTTON as u32,
         ID_STOP,
-        [108, 156, 90, 30],
+        [108, 230, 90, 30],
     );
     control(
         hwnd,
@@ -682,16 +721,16 @@ fn create_main() -> Result<HWND, String> {
         "",
         tab | BS_PUSHBUTTON as u32,
         ID_PTT,
-        [204, 156, 212, 30],
+        [204, 230, 212, 30],
     );
-    control(hwnd, label, "", 0, ID_REPLY, [12, 196, 404, 52]);
+    control(hwnd, label, "", 0, ID_REPLY, [12, 268, 404, 46]);
     control(
         hwnd,
         edit,
         "",
         WS_BORDER.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
         ID_LOG,
-        [12, 252, 404, 222],
+        [12, 320, 404, 312],
     );
     Ok(hwnd)
 }
@@ -764,9 +803,23 @@ fn reply(app: &App, text: &str) {
 fn refresh(app: &mut App) {
     let hwnd = app.hwnd;
     let running = app.running.as_ref().map(|r| r.mode);
+    let live_on = app.live.is_on();
     // The status line and the tray tooltip carry a persistent warning while
     // safety confirmations are off (the setting itself stays as the user set it).
-    let headline = status::headline(&app.brain_status, running, app.settings.confirmations);
+    // Live is its own session: the status says Live while it is on.
+    let state = if live_on {
+        match running {
+            Some(m) => format!("Live ({})", mode::label(m)),
+            None => "Live".into(),
+        }
+    } else {
+        status::readiness(&app.brain_status, running)
+    };
+    let headline = if app.settings.confirmations {
+        format!("Freefall: {state}")
+    } else {
+        format!("Freefall: {state} - {}", status::CONFIRMATIONS_OFF)
+    };
     set_text(hwnd, ID_STATUS, &headline);
     let url = app
         .brain
@@ -775,17 +828,35 @@ fn refresh(app: &mut App) {
         .unwrap_or_else(|| app.settings.brain_url.clone());
     let private = app.settings.private_app.as_deref();
     let sharing = if running.is_some() {
-        status::sharing(private, &url, app.recipients.as_deref())
+        if live_on {
+            let what = match private {
+                Some(a) => format!("only the windows of {a} (Private mode)"),
+                None => "your full screen".into(),
+            };
+            let to = match app.recipients.as_deref() {
+                Some(r) => format!("the brain at {url}, which sends it and your voice to {r}"),
+                None => format!("the brain at {url}"),
+            };
+            format!("Live is sharing {what} and your microphone with {to}. Esc twice or Stop ends Live.")
+        } else {
+            status::sharing(private, &url, app.recipients.as_deref())
+        }
     } else {
         let what = private.map_or("your full screen".to_string(), |a| format!("only the windows of {a}"));
-        format!("Not sharing. A task shares {what} with the brain, after you accept who receives it.")
+        format!("Not sharing. A task or Live shares {what} with the brain, after you accept who receives it.")
     };
     set_text(hwnd, ID_SHARING, &sharing);
     if let Some(i) = MODES.iter().position(|m| *m == app.mode) {
         send(hwnd, ID_MODE, CB_SETCURSEL, i, 0);
     }
     enable(hwnd, ID_SEND, running.is_none());
-    enable(hwnd, ID_STOP, running.is_some());
+    enable(hwnd, ID_STOP, running.is_some() || live_on);
+    enable(hwnd, ID_LIVE, app.brain.is_some() || live_on);
+    set_text(hwnd, ID_LIVE, app.live.button());
+    enable(hwnd, ID_LIVE_MUTE, live_on);
+    set_text(hwnd, ID_LIVE_MUTE, if app.live.muted() { "Unmute" } else { "Mute mic" });
+    set_text(hwnd, ID_LIVE_STATE, &app.live.headline());
+    set_text(hwnd, ID_LIVE_TEXT, &app.live.body());
     set_text(hwnd, ID_PTT, &voice::label(&app.ptt.state, &app.settings.hotkey));
     tray(hwnd, NIM_MODIFY, &headline);
 }
@@ -911,6 +982,32 @@ fn request(app: &App, kind: session::RequestKind, text: String) -> session::Requ
         consent_file: consent::default_path(),
         confirmations: app.settings.confirmations,
         overlay: app.overlay.is_some(),
+        live_provider: None,
+        speak: false,
+        live: freefall_client_core::live::LiveControls::new(),
+    }
+}
+
+/// The request for Live mode: its own voice + screen session, until stopped
+/// (`seconds: 0`), in the selected mode (Drive still asks for the typed word).
+/// "Speak replies" decides whether the Live model's voice plays.
+fn live_request(app: &App, provider: String) -> session::Request {
+    let b = app.brain.as_ref().expect("the caller checked the brain first");
+    session::Request {
+        brain_url: b.url.clone(),
+        owner_token: b.owner_token.clone(),
+        mode: app.mode,
+        kind: session::RequestKind::Live,
+        text: String::new(),
+        private_app: app.settings.private_app.clone(),
+        seconds: 0,
+        fake: app.options.fake,
+        consent_file: consent::default_path(),
+        confirmations: app.settings.confirmations,
+        overlay: app.overlay.is_some(),
+        live_provider: Some(provider),
+        speak: app.settings.speak_replies,
+        live: freefall_client_core::live::LiveControls::new(),
     }
 }
 
@@ -935,7 +1032,11 @@ fn start_session(app: &App, req: session::Request) -> Result<Running, String> {
 /// Why no task can start now: one is running, or there is no brain.
 fn cannot_start(app: &App) -> Option<String> {
     if app.running.is_some() {
-        return Some("A task is running. Stop it first.".into());
+        return Some(if app.live.is_on() {
+            "Live is on. Stop Live first.".into()
+        } else {
+            "A task is running. Stop it first.".into()
+        });
     }
     if app.brain.is_none() {
         return Some(format!("No brain yet: {}", status::readiness(&app.brain_status, None)));
@@ -946,7 +1047,12 @@ fn cannot_start(app: &App) -> Option<String> {
 /// The task field's text, sent as a typed task.
 fn send_task(app: &mut App) {
     if app.running.is_some() {
-        reply(app, "A task is running. Stop it first.");
+        let why = if app.live.is_on() {
+            "Live is on. Stop Live first."
+        } else {
+            "A task is running. Stop it first."
+        };
+        reply(app, why);
         return;
     }
     let text = get_text(app.hwnd, ID_TASK).trim().to_string();
@@ -995,8 +1101,11 @@ fn on_worker(app: &mut App) {
                 }
                 if let Some(said) = status::said(&line) {
                     reply(app, said);
-                    // Spoken replies: only `say:` replies are ever spoken.
-                    app.speech.speak(said);
+                    // Spoken replies: only `say:` replies are ever spoken, and
+                    // never over a running Live session (its voice plays there).
+                    if !app.live.is_on() {
+                        app.speech.speak(said);
+                    }
                     if let Some(why) = app.speech.unavailable()
                         && !app.speech_noted
                     {
@@ -1008,10 +1117,12 @@ fn on_worker(app: &mut App) {
             }
             Event::Confirm { request, reply, since } => app.open_confirm(request, reply, since),
             Event::Draw(update) => app.on_draw(update),
+            Event::Live(update) => app.live.apply(&update),
             Event::Finished { mode: m, result } => {
                 // A dialog still open when the task is over (the worker's own
                 // countdown ran out, or Stop) says no and closes.
                 app.deny_confirm();
+                let was_live = app.running.as_ref().is_some_and(Running::is_live);
                 app.running = None;
                 app.mode = mode::after_run(m);
                 // The task ended (done, stopped or failed): the drawings go.
@@ -1021,11 +1132,20 @@ fn on_worker(app: &mut App) {
                     Ok(()) => {
                         log(app, "task ended");
                         app.ptt.finish(None);
+                        if was_live {
+                            app.live.finished(None);
+                            reply(app, "Live stopped.");
+                        }
                     }
                     Err(e) => {
                         let e = if ours { e } else { freefall_windows::explain(e) };
                         log(app, &format!("error: {e}"));
-                        reply(app, &format!("Error: {}", first_line(&e)));
+                        if was_live {
+                            app.live.finished(Some(&first_line(&e)));
+                            reply(app, &format!("Live: {}", first_line(&e)));
+                        } else {
+                            reply(app, &format!("Error: {}", first_line(&e)));
+                        }
                         // A failed spoken task shows why in the button until
                         // the next press (or Stop).
                         app.ptt.finish(Some(&first_line(&e)));
@@ -1063,14 +1183,142 @@ fn ask(kind: Ask, question: &str) -> Option<String> {
     }
 }
 
+/// Why Live cannot start now, checked before anything is sent: the offered
+/// provider, a saved key for the brain the app started, and voice kept local.
+/// A missing key or a refused provider leaves Live off and says why.
+fn live_preflight(app: &App) -> Result<String, String> {
+    let ours = app.brain.as_ref().is_some_and(|b| b.owner_token.is_some());
+    let fake = app.options.fake;
+    crate::live::preflight(
+        &app.settings.live_provider,
+        &app.settings.stt,
+        ours,
+        fake,
+        |name| matches!(CredentialManager.get(name), Ok(Some(key)) if !key.is_empty()),
+    )
+}
+
+/// Live turned on: its own session (voice + screen) on the worker thread, in
+/// the selected mode. Off by default; nothing opens before the checks pass.
+fn start_live(app: &mut App) {
+    if app.live.is_on() {
+        return;
+    }
+    if let Some(why) = cannot_start(app) {
+        reply(app, &why);
+        refresh(app);
+        return;
+    }
+    let spec = match live_preflight(app) {
+        Ok(spec) => spec,
+        Err(why) => {
+            app.live.refuse(&why);
+            reply(app, &format!("Live: {why}"));
+            log(app, &format!("live: {why}"));
+            refresh(app);
+            return;
+        }
+    };
+    let req = live_request(app, spec.clone());
+    // A spoken reply in progress gives way to Live.
+    app.speech.stop();
+    app.live.start();
+    match start_session(app, req) {
+        Ok(r) => {
+            log(app, &format!("> (live {spec}) ({})", mode::label(app.mode)));
+            reply(app, "Live: connecting...");
+            app.recipients = None;
+            app.running = Some(r);
+            app.clear_overlay();
+            if app.mode == Mode::Guide {
+                app.show_overlay();
+            }
+        }
+        Err(e) => {
+            app.live.refuse(&e);
+            reply(app, &format!("Live: {e}"));
+            log(app, &format!("error: {e}"));
+        }
+    }
+    refresh(app);
+}
+
+/// End Live now: the toggle, a mode change or the window closing. The worker
+/// closes the microphone and speaker and sends `live.stop`.
+fn end_live(app: &mut App, why: &str) {
+    if !app.live.is_on() {
+        return;
+    }
+    app.live.stop();
+    if let Some(r) = &app.running
+        && r.is_live()
+    {
+        r.stop();
+        log(app, why);
+    }
+    refresh(app);
+}
+
+/// The Live toggle (window button or tray item).
+fn toggle_live(app: &mut App) {
+    if app.live.is_on() {
+        app.live.stop();
+        if let Some(r) = &app.running
+            && r.is_live()
+        {
+            r.stop();
+        }
+        log(app, "Live stopped");
+        reply(app, "Live stopped.");
+        refresh(app);
+    } else {
+        start_live(app);
+    }
+}
+
+/// The Mute button: pause or resume microphone audio of a running Live
+/// session (the session stays on, the agent's voice keeps playing).
+fn toggle_mute(app: &mut App) {
+    if !app.live.is_on() {
+        return;
+    }
+    let muted = !app.live.muted();
+    app.live.set_muted(muted);
+    if let Some(r) = &app.running
+        && r.is_live()
+    {
+        r.set_muted(muted);
+    }
+    reply(
+        app,
+        if muted {
+            "Live: microphone muted."
+        } else {
+            "Live: listening."
+        },
+    );
+    refresh(app);
+}
+
 fn select_mode(app: &mut App, requested: Mode) {
     match mode::select(app.mode, requested, Source::Menu)
         .and_then(|m| mode::available(m, app.settings.private_app.as_deref()).map(|()| m))
     {
         Ok(m) => {
             if m != app.mode {
-                // Moving away from the mode the drawings belong to clears them.
+                // Moving away from the mode the drawings belong to clears
+                // them, and Live ends (it is restarted in the new mode only
+                // when the user turns it on again).
                 app.clear_overlay();
+                if app.live.is_on() {
+                    app.live.stop();
+                    if let Some(r) = &app.running
+                        && r.is_live()
+                    {
+                        r.stop();
+                        log(app, "Live stopped: the mode changed");
+                    }
+                }
             }
             app.mode = m;
             if m == Mode::Drive {
@@ -1105,6 +1353,12 @@ fn stop(app: &mut App) {
     }
     app.ptt.cancel();
     app.speech.stop();
+    // Stop (window or tray) ends Live too: the speaker is flushed at once,
+    // the microphone and speaker close and the brain gets live.stop.
+    if app.live.is_on() {
+        app.live.stop();
+        log(app, "Live stopped: Stop pressed");
+    }
     refresh(app);
 }
 
@@ -1186,7 +1440,8 @@ fn ptt_poll(app: &mut App) {
 fn quit(hwnd: HWND) {
     let running = with_app(|a| a.running.is_some()).unwrap_or(false);
     let question = if running {
-        "A task is running. Stop it and quit Freefall? The brain Freefall started stops too."
+        "A task or Live is running. Stop it and quit Freefall? Its microphone and speaker close and the brain \
+         Freefall started stops too."
     } else {
         "Quit Freefall? The brain Freefall started stops too."
     };
@@ -1224,7 +1479,7 @@ fn quit(hwnd: HWND) {
 }
 
 fn tray_menu(hwnd: HWND) {
-    let Some((current, running)) = with_app(|a| (a.mode, a.running.is_some())) else {
+    let Some((current, running, live_on)) = with_app(|a| (a.mode, a.running.is_some(), a.live.is_on())) else {
         return;
     };
     // SAFETY: a popup menu owned here and destroyed below.
@@ -1246,7 +1501,15 @@ fn tray_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, flags, MENU_MODE + i, PCWSTR(label.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let stop_flags = if running { MF_STRING } else { MF_STRING | MF_GRAYED };
+        // Live: a toggle (checked while Live is on).
+        let live_label = wide(if live_on { "Live: on (Stop Live)" } else { "Live" });
+        let live_flags = if live_on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, live_flags, MENU_LIVE, PCWSTR(live_label.as_ptr()));
+        let stop_flags = if running || live_on {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         let _ = AppendMenuW(menu, stop_flags, MENU_STOP, w!("Stop"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1270,6 +1533,9 @@ fn tray_menu(hwnd: HWND) {
     };
     match chosen {
         MENU_SHOW => show(hwnd),
+        MENU_LIVE => {
+            with_app(toggle_live);
+        }
         MENU_STOP => {
             with_app(stop);
         }
@@ -1358,6 +1624,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 (ID_STOP, BN_CLICKED) => {
                     with_app(stop);
                 }
+                (ID_LIVE, BN_CLICKED) => {
+                    with_app(toggle_live);
+                }
+                (ID_LIVE_MUTE, BN_CLICKED) => {
+                    with_app(toggle_mute);
+                }
                 (ID_SETTINGS, BN_CLICKED) => open_settings(),
                 (ID_MODE, CBN_SELCHANGE) => {
                     let i = send(hwnd, ID_MODE, CB_GETCURSEL, 0, 0);
@@ -1371,9 +1643,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Closing the window hides it; Quit is in the tray menu. The
-            // overlay goes with it.
-            with_app(App::clear_overlay);
+            // Closing the window hides it; Quit is in the tray menu. Live
+            // ends (microphone and speaker close) and the overlay goes with it.
+            with_app(|a| {
+                end_live(a, "Live stopped: the window closed");
+                a.clear_overlay();
+            });
             // SAFETY: our own window.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1428,7 +1703,7 @@ fn open_settings() {
     }
     // Two columns: the brain, keys and privacy on the left; speech on the
     // right, with the four local speech models.
-    let (width, height) = (960, 640);
+    let (width, height) = (960, 720);
     let (x, y) = centered(width, height);
     // SAFETY: a top-level window of our own class.
     let Ok(hwnd) = (unsafe {
@@ -1572,6 +1847,17 @@ fn open_settings() {
     control(hwnd, edit, "", field, ID_BRAIN_URL, [166, top, 306, 24]);
     let top = row(&mut y, "Brain Python (optional)", 24);
     control(hwnd, edit, "", field, ID_BRAIN_PYTHON, [166, top, 306, 24]);
+    let top = row(&mut y, "Live provider (optional)", 24);
+    control(hwnd, edit, "", field, ID_LIVE_PROVIDER, [166, top, 306, 24]);
+    control(
+        hwnd,
+        label,
+        "Empty: gemini-live:gemini-live-1 (needs GEMINI_API_KEY). Or openai-realtime:<model> (OPENAI_API_KEY).",
+        0,
+        0,
+        [166, y - 4, 306, 30],
+    );
+    y += 28;
     control(
         hwnd,
         button,
@@ -1674,6 +1960,7 @@ fn fill_settings(app: &mut App, hwnd: HWND) {
     set_text(hwnd, ID_HOTKEY, &s.hotkey);
     set_text(hwnd, ID_BRAIN_URL, &s.brain_url);
     set_text(hwnd, ID_BRAIN_PYTHON, &s.brain_python);
+    set_text(hwnd, ID_LIVE_PROVIDER, &s.live_provider);
     key_status(hwnd);
     refresh_stt_view(app, hwnd);
 }
@@ -1979,6 +2266,11 @@ fn save_settings(hwnd: HWND) {
         return;
     }
     s.brain_python = get_text(hwnd, ID_BRAIN_PYTHON).trim().to_string();
+    s.live_provider = get_text(hwnd, ID_LIVE_PROVIDER).trim().to_string();
+    if let Err(e) = crate::live::spec(&s.live_provider, with_app(|a| a.options.fake).unwrap_or(false)) {
+        note(&e);
+        return;
+    }
     let mut problems = Vec::new();
     if s.launch_at_login != before.launch_at_login {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -1993,8 +2285,14 @@ fn save_settings(hwnd: HWND) {
     {
         problems.push(e);
     }
-    let restart = (&s.provider, &s.stt, &s.brain_url, &s.brain_python)
-        != (&before.provider, &before.stt, &before.brain_url, &before.brain_python);
+    let restart = (&s.provider, &s.stt, &s.brain_url, &s.brain_python, &s.live_provider)
+        != (
+            &before.provider,
+            &before.stt,
+            &before.brain_url,
+            &before.brain_python,
+            &before.live_provider,
+        );
     with_app(|a| {
         a.settings = s.clone();
         a.speech.set_enabled(s.speak_replies);

@@ -166,6 +166,9 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         confirmations: None,
         // No overlay window on Linux yet: it does not advertise `draw`.
         draw: None,
+        // Headless Live: no microphone or speaker backend on Linux yet.
+        live: None,
+        on_live: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

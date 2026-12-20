@@ -93,20 +93,22 @@ fn device_error(what: &str, e: windows::core::Error) -> String {
     format!("microphone: {what}: {e}")
 }
 
-/// The device's sample format, channels, rate and frame size.
-struct MixFormat {
-    format: SampleFormat,
-    channels: u16,
-    rate: u32,
-    block: usize,
+/// The device's sample format, channels, rate and frame size (shared by the
+/// microphone capture in `audio.rs` and the speaker playback in `audio_out.rs`).
+pub(crate) struct MixFormat {
+    pub(crate) format: SampleFormat,
+    pub(crate) channels: u16,
+    pub(crate) rate: u32,
+    pub(crate) block: usize,
 }
 
-/// Read a mix format WASAPI handed out.
+/// Read a mix format WASAPI handed out (either endpoint). The error carries
+/// no device prefix; the caller adds "microphone:" or "speaker:".
 ///
 /// # Safety
 /// `mix` points to a valid WAVEFORMATEX (or WAVEFORMATEXTENSIBLE when its
 /// cbSize says so).
-unsafe fn mix_format(mix: *const WAVEFORMATEX) -> Result<MixFormat, String> {
+pub(crate) unsafe fn mix_format(mix: *const WAVEFORMATEX) -> Result<MixFormat, String> {
     // SAFETY: per the contract; the structs are packed, so read unaligned.
     let wf = unsafe { std::ptr::read_unaligned(mix) };
     let sub = if wf.wFormatTag == voice::FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
@@ -117,11 +119,11 @@ unsafe fn mix_format(mix: *const WAVEFORMATEX) -> Result<MixFormat, String> {
     } else {
         None
     };
-    let format = voice::sample_format(wf.wFormatTag, sub, wf.wBitsPerSample).map_err(|e| format!("microphone: {e}"))?;
+    let format = voice::sample_format(wf.wFormatTag, sub, wf.wBitsPerSample)?;
     let (channels, rate, block) = (wf.nChannels, wf.nSamplesPerSec, wf.nBlockAlign as usize);
     if channels == 0 || rate == 0 || block != format.bytes() * channels as usize {
         return Err(format!(
-            "microphone: unsupported format: {channels} channels at {rate} Hz, {block}-byte frames"
+            "unsupported format: {channels} channels at {rate} Hz, {block}-byte frames"
         ));
     }
     Ok(MixFormat {
@@ -150,7 +152,7 @@ fn record(tx: &Sender<Vec<u8>>, ready: &Sender<Result<(), String>>, stop: &Atomi
         let mix = client
             .GetMixFormat()
             .map_err(|e| device_error("cannot read the recording format", e))?;
-        let format = mix_format(mix);
+        let format = mix_format(mix).map_err(|e| format!("microphone: {e}"));
         let initialized = match &format {
             Ok(_) => client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, mix, None)

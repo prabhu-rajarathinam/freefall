@@ -29,10 +29,13 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::Backends;
 use freefall_client_core::consent::Gate;
 use freefall_client_core::ink::DrawUpdate;
+use freefall_client_core::live::{LiveControls, LiveUpdate};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{ConfirmRequest, Mode};
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, MicStart, RunHooks, WaitEnter};
-use freefall_client_core::session::{ConfirmAsk, UserMonitor};
+use freefall_client_core::runner::{
+    self, Args, FAKE_TARGET, LiveListener, LiveRunHooks, MicStart, RunHooks, VoiceStart, WaitEnter,
+};
+use freefall_client_core::session::{ConfirmAsk, UserMonitor, VoiceSink};
 use freefall_client_core::{fakes, safety::UserEvent};
 
 use crate::confirm;
@@ -58,6 +61,10 @@ pub enum Event {
     /// or clear when the task ends, is stopped, or the brain clears). Only
     /// when the request has `overlay` set.
     Draw(DrawUpdate),
+    /// Live mode news from the brain (`live.state`, `live.transcript`,
+    /// `live.activity`), in arrival order, before the run ends. Only for a
+    /// Live request.
+    Live(LiveUpdate),
     /// The run ended: Ok, or why not.
     Finished { mode: Mode, result: Result<(), String> },
 }
@@ -88,16 +95,22 @@ pub struct Prepared {
     /// Blocks until the user releases push to talk. None: the window's
     /// release signal (or Stop). Tests may supply their own.
     pub enter: Option<WaitEnter>,
+    /// The speaker for Live mode's agent voice. None: the platform's own
+    /// (`freefall_windows::win::audio_out::Speaker` on Windows, nothing on
+    /// other OSes, where Live plays no voice). Tests put a fake sink here.
+    pub voice: Option<VoiceStart>,
 }
 
 pub type Prepare = Box<dyn FnOnce(&Args) -> Result<Prepared, String> + Send>;
 
-/// What a task asks the brain: typed text, or speech recorded by the
-/// microphone that the brain transcribes.
+/// What a task asks the brain: typed text, speech recorded by the microphone
+/// that the brain transcribes, or Live mode (one always-on voice + screen
+/// session on the same runner and session stack).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
     Text,
     Voice,
+    Live,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +135,14 @@ pub struct Request {
     /// capability and sends [`Event::Draw`] updates to the window. Off: draw
     /// lines and `ink.draw` events are no-ops.
     pub overlay: bool,
+    /// Live mode: the provider spec sent in `live.start` (None: the brain's
+    /// own `live_provider`).
+    pub live_provider: Option<String>,
+    /// Live mode: ask for the agent's voice (`live.start` `speak`; the
+    /// "Speak replies" setting). Off: transcripts only.
+    pub speak: bool,
+    /// Live mode's stop and mute switches; the window keeps a clone.
+    pub live: LiveControls,
 }
 
 /// `confirmations` for session.create: false only when the user turned
@@ -146,6 +167,17 @@ pub fn args(req: &Request) -> Result<Args, String> {
     match req.kind {
         RequestKind::Text => v.extend(["--text".into(), req.text.clone()]),
         RequestKind::Voice => v.push("--voice".into()),
+        RequestKind::Live => {
+            v.push("--live".into());
+            // The CLI refuses --live-provider and --speak without --live;
+            // they go before --seconds like every other option.
+            if let Some(spec) = &req.live_provider {
+                v.extend(["--live-provider".to_string(), spec.clone()]);
+            }
+            if req.speak {
+                v.push("--speak".into());
+            }
+        }
     }
     v.extend(["--seconds".into(), req.seconds.to_string()]);
     if let Some(app) = &req.private_app {
@@ -169,6 +201,7 @@ fn fake_prepared(a: &Args) -> Prepared {
         monitor: None,
         mic: None,
         enter: None,
+        voice: None,
     }
 }
 
@@ -189,6 +222,7 @@ pub fn windows_prepare() -> Prepare {
             })),
             mic: None,
             enter: None,
+            voice: None,
         })
     })
 }
@@ -252,6 +286,9 @@ pub struct Running {
     done: Arc<AtomicBool>,
     /// The spoken task's press-Enter wait; release ends the recording.
     release: Release,
+    /// A Live run's switches (None for every other task): Stop and the Live
+    /// toggle end it, the mute button pauses the microphone.
+    live: Option<LiveControls>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -261,6 +298,21 @@ impl Running {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.release.signal();
+        if let Some(live) = &self.live {
+            live.stop();
+        }
+    }
+
+    /// This run is Live mode.
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// Pause or resume microphone audio of a Live run.
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(live) = &self.live {
+            live.set_muted(muted);
+        }
     }
 
     /// The push-to-talk button or hotkey was released: let the recording
@@ -304,6 +356,7 @@ pub fn start(
     let release = Release::new();
     let worker_release = release.clone();
     let mode = req.mode;
+    let live = (req.kind == RequestKind::Live).then(|| req.live.clone());
     let handle = std::thread::Builder::new()
         .name("freefall-task".into())
         .spawn(move || {
@@ -325,6 +378,7 @@ pub fn start(
         stop,
         done,
         release,
+        live,
         handle: Some(handle),
     })
 }
@@ -344,6 +398,22 @@ fn default_mic() -> Option<MicStart> {
     None
 }
 
+/// The platform's speaker for Live mode's agent voice (asked for with
+/// `--speak`): WASAPI shared-mode playback to the default render device.
+#[cfg(windows)]
+fn default_voice() -> Option<VoiceStart> {
+    Some(Box::new(|| {
+        Ok(Box::new(freefall_windows::win::audio_out::Speaker::start()?) as Box<dyn VoiceSink>)
+    }))
+}
+
+/// Other OSes have no speaker backend: the brain's `VoiceOut` frames are
+/// dropped (transcripts still arrive).
+#[cfg(not(windows))]
+fn default_voice() -> Option<VoiceStart> {
+    None
+}
+
 fn run(
     a: &Args,
     req: Request,
@@ -359,6 +429,7 @@ fn run(
         monitor,
         mic,
         enter,
+        voice,
     } = prepare(a)?;
     let gate = Gate::new(
         req.consent_file.clone(),
@@ -396,16 +467,39 @@ fn run(
     // too so the worker never waits forever. The wait runs in the runner's
     // Enter thread, which holds this clone of the release.
     let enter_release = release.clone();
+    // Live mode hooks: the microphone streams continuously (WASAPI here, a
+    // fake in tests; the same hook as push to talk), the speaker plays the
+    // agent's voice only when "Speak replies" is on, and every brain update
+    // goes to the window as Event::Live. Other requests keep the plain hooks.
+    let device = mic.map(|make| make()).or_else(default_mic);
+    let is_live = req.kind == RequestKind::Live;
+    let (voice_mic, live, on_live) = if is_live {
+        let live = LiveRunHooks {
+            mic: device,
+            voice: if req.speak { voice.or_else(default_voice) } else { None },
+            controls: req.live.clone(),
+        };
+        let send_live = send.clone();
+        let listener: LiveListener = Box::new(move |update: &LiveUpdate| send_live(Event::Live(update.clone())));
+        (None, Some(live), Some(listener))
+    } else {
+        (device, None, None)
+    };
     let hooks = RunHooks {
         target,
         user_events: stoppable(monitor, stop, send.clone()),
         consent: Some(gate),
         owner_token: req.owner_token.clone(),
-        mic: mic.map(|make| make()).or_else(default_mic),
+        mic: voice_mic,
+        // Release to send: the window signals it on release, and Stop
+        // signals it too so the worker never waits forever. The wait runs in
+        // the runner's Enter thread, which holds this clone of the release.
         enter: Some(enter.unwrap_or_else(|| Box::new(move || enter_release.wait()))),
         confirm: Some(ask_confirm),
         confirmations,
         draw,
+        live,
+        on_live,
     };
     let result = runner::run_with_output(freefall_windows::CLIENT_NAME, a, backends, hooks, |line| {
         send(Event::Line(line))
@@ -450,6 +544,7 @@ fn stoppable(start: Option<StartMonitor>, stop: Arc<AtomicBool>, send: impl Fn(E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freefall_client_core::protocol::LiveSpeaker;
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, channel};
 
@@ -468,6 +563,20 @@ mod tests {
             consent_file: Some(dir.join("client-consent.json")),
             confirmations: true,
             overlay: false,
+            live_provider: None,
+            speak: false,
+            live: LiveControls::new(),
+        }
+    }
+
+    fn live_request(url: &str, consent: &str, provider: &str) -> Request {
+        Request {
+            kind: RequestKind::Live,
+            text: String::new(),
+            seconds: 0,
+            live_provider: Some(provider.into()),
+            speak: true,
+            ..request(url, Mode::DryRun, consent)
         }
     }
 
@@ -862,6 +971,18 @@ mod tests {
         })
     }
 
+    /// Fake backends with a Live microphone and speaker put in place of the
+    /// platform devices.
+    fn live_prepare(mic: Option<MicFactory>, voice: Option<VoiceStart>) -> Prepare {
+        let (mut mic, mut voice) = (mic, voice);
+        Box::new(move |a: &Args| {
+            let mut prepared = fake_prepared(a);
+            prepared.mic = mic.take();
+            prepared.voice = voice.take();
+            Ok(prepared)
+        })
+    }
+
     /// A microphone factory for [`fake_prepare_with`].
     fn mic_factory(chunks: Vec<Vec<u8>>, log: Arc<Mutex<Vec<&'static str>>>) -> MicFactory {
         Box::new(move || fake_mic(chunks, log))
@@ -925,7 +1046,7 @@ mod tests {
         loop {
             match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
                 Event::Line(l) => lines.push(l),
-                Event::Draw(_) => {}
+                Event::Draw(_) | Event::Live(_) => {}
                 Event::Finished { result, .. } => return (lines, result),
                 e => panic!("unexpected event mid-run: {e:?} {lines:?}"),
             }
@@ -1457,6 +1578,7 @@ mod tests {
             match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
                 Event::Line(_) => {}
                 Event::Draw(update) => draws.push(update),
+                Event::Live(_) => {}
                 Event::Confirm { .. } => panic!("no confirmation expected in a draw task"),
                 Event::Finished { result, .. } => break result,
             }
@@ -1566,6 +1688,7 @@ mod tests {
                         running.stop();
                     }
                 }
+                Event::Live(_) => {}
                 Event::Confirm { .. } => panic!("no confirmation expected in a draw task"),
                 Event::Finished { result, .. } => {
                     assert_eq!(result, Ok(()));
@@ -1596,6 +1719,7 @@ mod tests {
             match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
                 Event::Line(_) => {}
                 Event::Draw(update) => draws.push(update),
+                Event::Live(_) => {}
                 Event::Confirm { .. } => panic!("no confirmation expected in a draw task"),
                 Event::Finished { result, .. } => break result,
             }
@@ -1613,5 +1737,291 @@ mod tests {
         assert_eq!(d1["observed"]["via"], "noop", "draw lines are safe no-ops");
         assert!(running.stop_and_wait(Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    /// A fake speaker sink for the Live tests: records the PCM written and
+    /// whether it was dropped (the real device closes on drop).
+    struct FakeLiveSpeaker {
+        played: Arc<Mutex<Vec<u8>>>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl VoiceSink for FakeLiveSpeaker {
+        fn write(&mut self, pcm: &[u8]) {
+            self.played.lock().unwrap().extend_from_slice(pcm);
+        }
+        fn clear(&mut self) {
+            // A flush discards queued audio; what already played stays in the log.
+        }
+    }
+
+    impl Drop for FakeLiveSpeaker {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// What the Live stub brain got.
+    #[derive(Default)]
+    struct AppLiveGot {
+        live_start: Option<serde_json::Value>,
+        live_stop: Option<serde_json::Value>,
+        audio_seqs: Vec<u32>,
+        audio_lens: Vec<usize>,
+        audio_bytes: usize,
+        frames: usize,
+        kinds: Vec<String>,
+    }
+
+    /// A WebSocket brain on loopback for the app's Live mode:
+    /// - `session.create` -> `session.created`;
+    /// - `live.start` -> `live.state on` (fake:fixture, 5 fps, 24000 Hz),
+    ///   a user transcript (final), an agent transcript, agent activity and
+    ///   two `VoiceOut` binary frames (PCM16) to the speaker;
+    /// - `live.stop` -> `live.state off` (fake:fixture);
+    /// - records every `AudioIn` sequence and screen frame.
+    fn live_stub_brain(voice: &'static [u8]) -> (String, Arc<Mutex<AppLiveGot>>, JoinHandle<()>) {
+        use freefall_client_core::media::{self, MediaKind};
+        use freefall_client_core::protocol::{encode, ev};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let got = Arc::new(Mutex::new(AppLiveGot::default()));
+        let seen = got.clone();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut id = 20u64;
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(bytes) => match media::decode(&bytes).unwrap() {
+                        (MediaKind::ScreenFrame, ..) => seen.lock().unwrap().frames += 1,
+                        (MediaKind::AudioIn, _, n, payload) => {
+                            let mut g = seen.lock().unwrap();
+                            g.audio_seqs.push(n);
+                            g.audio_lens.push(payload.len());
+                            g.audio_bytes += payload.len();
+                        }
+                        (kind, ..) => panic!("the app sent {kind:?}"),
+                    },
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        let mut send_text =
+                            |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, k: &str, data: serde_json::Value| {
+                                id += 1;
+                                let _ = ws.send(Message::text(encode(k, Some("s_1"), id as f64, id, &data)));
+                            };
+                        match kind.as_str() {
+                            ev::SESSION_CREATE => send_text(
+                                &mut ws,
+                                ev::SESSION_CREATED,
+                                serde_json::json!({"session": "s_1", "brain": "test",
+                                    "provider": "fake:planner", "decider": "local", "stt": "off"}),
+                            ),
+                            ev::LIVE_START => {
+                                seen.lock().unwrap().live_start = Some(v["data"].clone());
+                                send_text(
+                                    &mut ws,
+                                    ev::LIVE_STATE,
+                                    serde_json::json!({"on": true, "provider": "fake:fixture",
+                                        "fps": 5, "audio_rate": 24000}),
+                                );
+                                send_text(
+                                    &mut ws,
+                                    ev::LIVE_TRANSCRIPT,
+                                    serde_json::json!({"role": "user", "text": "open the notes", "final": true}),
+                                );
+                                send_text(
+                                    &mut ws,
+                                    ev::LIVE_ACTIVITY,
+                                    serde_json::json!({"who": "agent", "active": true}),
+                                );
+                                send_text(
+                                    &mut ws,
+                                    ev::LIVE_TRANSCRIPT,
+                                    serde_json::json!({"role": "agent", "text": "Opening the notes"}),
+                                );
+                                // Two VoiceOut frames split mid-sample boundary as the brain sends them.
+                                for (i, part) in voice.chunks(6).enumerate() {
+                                    id += 1;
+                                    let frame = media::encode(
+                                        MediaKind::VoiceOut,
+                                        id as f64,
+                                        id as u32,
+                                        &part[..part.len() / 2 * 2],
+                                    );
+                                    let _ = ws.send(Message::binary(frame));
+                                    let _ = i;
+                                }
+                            }
+                            ev::LIVE_STOP => {
+                                seen.lock().unwrap().live_stop = Some(v["data"].clone());
+                                send_text(
+                                    &mut ws,
+                                    ev::LIVE_STATE,
+                                    serde_json::json!({"on": false, "provider": "fake:fixture"}),
+                                );
+                            }
+                            _ => {}
+                        }
+                        seen.lock().unwrap().kinds.push(kind);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        (url, got, handle)
+    }
+
+    #[test]
+    fn live_request_is_checked_by_the_cli_parser() {
+        let r = live_request(
+            "ws://127.0.0.1:8765/v1/session",
+            "live-args",
+            "gemini-live:gemini-4-live",
+        );
+        let a = args(&r).unwrap();
+        assert!(a.live && a.speak && !a.voice && a.text.is_none());
+        assert_eq!(a.live_provider.as_deref(), Some("gemini-live:gemini-4-live"));
+        assert_eq!(a.seconds, 0, "Live runs until stopped");
+        // Without a provider or speak the flags are left off, and the parser accepts it.
+        let quiet = Request {
+            live_provider: None,
+            speak: false,
+            ..live_request("ws://127.0.0.1:8765/v1/session", "live-args2", "")
+        };
+        let a = args(&quiet).unwrap();
+        assert!(a.live && !a.speak && a.live_provider.is_none());
+    }
+
+    #[test]
+    fn live_mode_runs_through_the_app_session_and_stops_cleanly() {
+        // 12 bytes -> two VoiceOut frames of 6 bytes each.
+        let voice_pcm: &'static [u8] = &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0];
+        let (url, got, brain) = live_stub_brain(voice_pcm);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let chunks: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i + 1; 1440]).collect();
+        let mic = mic_factory(chunks.clone(), log.clone());
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let speaker = FakeLiveSpeaker {
+            played: played.clone(),
+            closed: closed.clone(),
+        };
+        let voice: VoiceStart = Box::new(move || Ok(Box::new(speaker) as Box<dyn VoiceSink>));
+        let prepare = live_prepare(Some(mic), Some(voice));
+        let req = live_request(&url, "live-app", "fake:fixture");
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, _) = asker(vec![Some("yes"), Some("yes"), Some("yes")]);
+        let (tx, rx) = channel();
+        let running = start(req, prepare, ask, tx, Arc::new(|| {})).unwrap();
+        assert!(running.is_live());
+
+        let mut lines = Vec::new();
+        let mut updates: Vec<LiveUpdate> = Vec::new();
+        let mut stopped = false;
+        let mut result: Option<Result<(), String>> = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while result.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out; lines: {lines:?}");
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                Ok(Event::Line(l)) => lines.push(l),
+                Ok(Event::Live(u)) => updates.push(u),
+                Ok(Event::Draw(_)) => {}
+                Ok(Event::Confirm { .. }) => panic!("no confirmation in a Live test"),
+                Ok(Event::Finished { result: r, .. }) => result = Some(r),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the worker vanished: {lines:?}"),
+            }
+            if !stopped && !lines.is_empty() {
+                let voice_now = played.lock().unwrap().len();
+                let ready = {
+                    let g = got.lock().unwrap();
+                    g.audio_seqs.len() >= 3 && g.frames >= 2 && voice_now == voice_pcm.len()
+                };
+                if ready {
+                    // Live is on, has heard the microphone, watched the screen
+                    // and played the voice: the Live toggle turns off.
+                    stopped = true;
+                    running.stop();
+                }
+            }
+        }
+        let result = result.unwrap();
+        assert_eq!(result, Ok(()), "lines: {lines:?}");
+        assert!(stopped, "the test stops Live itself");
+
+        // Events to the window: live.state on, transcripts and activity.
+        assert!(
+            updates.iter().any(|u| matches!(u, LiveUpdate::State(s) if s.on
+                && s.provider.as_deref() == Some("fake:fixture") && s.fps == Some(5.0))),
+            "{updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|u| matches!(u, LiveUpdate::Transcript(t) if t.role == LiveSpeaker::User
+                    && t.text == "open the notes" && t.is_final == Some(true))),
+            "{updates:?}"
+        );
+        assert!(
+            updates.iter().any(
+                |u| matches!(u, LiveUpdate::Transcript(t) if t.role == LiveSpeaker::Agent
+                    && t.text == "Opening the notes")
+            ),
+            "{updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|u| matches!(u, LiveUpdate::Activity(a) if a.who == LiveSpeaker::Agent && a.active)),
+            "{updates:?}"
+        );
+        assert!(
+            updates.iter().any(|u| matches!(u, LiveUpdate::State(s) if !s.on)),
+            "the brain's live.state off reached the window: {updates:?}"
+        );
+        assert!(lines.iter().any(|l| l == "live: on fake:fixture (5 fps)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "live: off"), "{lines:?}");
+
+        // The brain side: live.start with provider and speak, the microphone
+        // streamed in one sequence (30 ms chunks), frames at the asked rate,
+        // live.stop {}. and live.state off.
+        let g = got.lock().unwrap();
+        assert_eq!(
+            g.live_start.as_ref(),
+            Some(&serde_json::json!({"provider": "fake:fixture", "speak": true}))
+        );
+        assert_eq!(g.live_stop.as_ref(), Some(&serde_json::json!({})));
+        assert_eq!(g.audio_seqs, vec![1, 2, 3], "continuous AudioIn sequence");
+        assert!(g.audio_lens.iter().all(|n| *n == 1440), "{:?}", g.audio_lens);
+        assert_eq!(g.audio_bytes, 3 * 1440);
+        assert!(
+            g.frames >= 2,
+            "a frame before Live and frames while Live is on: {}",
+            g.frames
+        );
+        assert!(g.kinds.iter().any(|k| k == "live.start"));
+        drop(g);
+
+        // The speaker played the VoiceOut PCM and was closed; the microphone closed.
+        assert_eq!(played.lock().unwrap().as_slice(), voice_pcm);
+        assert!(closed.load(Ordering::SeqCst), "the speaker is dropped when Live ends");
+        assert_eq!(*log.lock().unwrap(), ["open", "close"]);
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+        let _ = brain.join();
     }
 }

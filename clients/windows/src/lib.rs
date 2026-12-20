@@ -15,9 +15,12 @@
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
-//! - microphone (`--voice`): WASAPI shared-mode capture from the default
-//!   recording device, only while the user records; converted to the
+//! - microphone (`--voice`, Live mode): WASAPI shared-mode capture from the
+//!   default recording device, only while the user records; converted to the
 //!   brain's 24 kHz PCM16 by the core's `voice` module (`win::audio`).
+//! - speaker (Live mode's agent voice): WASAPI shared-mode playback to the
+//!   default render device, 24 kHz PCM16 converted to the device format by
+//!   the core's `playback` module (`win::audio_out`).
 //!
 //! Everything that decides something is OS-neutral and tested on any OS.
 //! The `win` module only calls the Windows APIs and is compiled on Windows
@@ -161,6 +164,10 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         confirmations: None,
         // The CLI has no overlay window: it does not advertise `draw`.
         draw: None,
+        // Headless Live: `--live` sees the screen only (no microphone, no
+        // speaker), as the README says; the desktop app hooks both.
+        live: None,
+        on_live: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -169,7 +176,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
 fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
-        user_events: Box::new(Vec::new),
+        user_events: Box::new(Vec::new()),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         mic: None,
@@ -177,6 +184,8 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         confirm: None,
         confirmations: None,
         draw: None,
+        live: None,
+        on_live: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

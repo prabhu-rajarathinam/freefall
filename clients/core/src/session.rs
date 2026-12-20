@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::backend::{AxAction, Backends};
 use crate::ink::{self, DrawUpdate, Ink};
 use crate::lines::{self, Line};
+use crate::live::LiveSession;
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
@@ -124,6 +125,16 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// thread. Only used when [`ClientConfig::overlay`] is set.
 pub type DrawSink = Box<dyn FnMut(DrawUpdate) + Send>;
 
+/// Plays the Live model's voice (`VoiceOut` binary frames: PCM16, 24 kHz,
+/// mono). `write` and `clear` are called on the session's thread and must
+/// return at once (queue, never block): `write` hands over audio, `clear`
+/// drops everything queued (barge-in: `live.activity` `interrupted`, or Live
+/// ended). The speaker device is the sink's own; dropping it closes it.
+pub trait VoiceSink: Send {
+    fn write(&mut self, pcm: &[u8]);
+    fn clear(&mut self);
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -196,6 +207,11 @@ pub struct Client<T: Transport> {
     draw_sink: Option<DrawSink>,
     /// Whether anything was drawn since the last clear (sent to the sink).
     has_ink: bool,
+    /// Live mode on this session: driven by `live.state` (see [`live`]).
+    live: LiveSession,
+    /// Where the Live model's voice (`VoiceOut` frames) plays. Only installed
+    /// when Live was asked to speak; cleared on barge-in and when Live ends.
+    voice_sink: Option<Box<dyn VoiceSink>>,
 }
 
 impl<T: Transport> Client<T> {
@@ -228,7 +244,53 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             draw_sink: None,
             has_ink: false,
+            live: LiveSession::default(),
+            voice_sink: None,
         }
+    }
+
+    /// Install the speaker for the Live model's voice (`VoiceOut` frames,
+    /// PCM16 24 kHz mono). Call it before [`Client::start_live`]: voice is
+    /// written to the sink only while Live is on, and the sink is flushed on
+    /// barge-in and as soon as Live ends or the session stops.
+    pub fn set_voice_sink(&mut self, sink: Box<dyn VoiceSink>) {
+        self.voice_sink = Some(sink);
+    }
+
+    /// Drop everything queued for the speaker but keep the device open (the
+    /// user talked over the agent: barge-in).
+    pub fn flush_voice(&mut self) {
+        if let Some(sink) = self.voice_sink.as_mut() {
+            sink.clear();
+        }
+    }
+
+    /// Flush the speaker and forget it (Live ended, stop, session over).
+    /// Dropping the sink stops the playback device.
+    pub fn clear_voice(&mut self) {
+        self.flush_voice();
+        self.voice_sink = None;
+    }
+
+    /// Live's state on this session (the brain's `live.state` events).
+    pub fn live_session(&self) -> &LiveSession {
+        &self.live
+    }
+
+    /// The brain confirmed Live is on: microphone audio, frames at
+    /// [`Client::live_fps`] and voice playback are active.
+    pub fn live_active(&self) -> bool {
+        self.live.on && !self.stopped
+    }
+
+    /// `live.start` was sent and the brain has not answered yet.
+    pub fn live_wanted(&self) -> bool {
+        self.live.wanted
+    }
+
+    /// Frames per second the brain asked for while Live is on.
+    pub fn live_fps(&self) -> f64 {
+        self.live.fps
     }
 
     /// Install the overlay's drawing sink (see [`ClientConfig::overlay`]).
@@ -383,6 +445,64 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
 
+    /// Start Live mode on the open session: `live.start` with the Live
+    /// provider to use (None: the brain's own `live_provider`) and whether
+    /// the agent's voice should be sent (`speak`; transcripts arrive either
+    /// way). The brain answers with `live.state`: `on` carries the frame rate
+    /// and voice rate, or `off` carries why Live did not start (for example a
+    /// missing key). Only after `session.created`.
+    pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        if self.session.is_none() {
+            return Err("no session: live.start is sent only after session.created".into());
+        }
+        if self.stopped {
+            return Err("session stopped: cannot start Live".into());
+        }
+        self.live = LiveSession {
+            wanted: true,
+            provider: provider.map(str::to_string),
+            ..LiveSession::default()
+        };
+        let data = LiveStart {
+            provider: provider.map(str::to_string),
+            speak: Some(speak),
+        };
+        self.send(ev::LIVE_START, &data)
+    }
+
+    /// Stop Live: flush and drop the speaker at once, then `live.stop` when a
+    /// start was still pending or Live was on. Nothing more is streamed or
+    /// played after this returns. Returns whether `live.stop` was sent (the
+    /// brain then answers `live.state off`).
+    pub fn stop_live(&mut self) -> Result<bool, String> {
+        let asked = self.live.wanted || self.live.on;
+        self.live.reset();
+        if !asked {
+            return Ok(false);
+        }
+        self.clear_voice();
+        self.send(ev::LIVE_STOP, &json!({}))?;
+        Ok(true)
+    }
+
+    /// One binary frame from the brain. Only `VoiceOut` is for the client:
+    /// agent voice, played while Live is on (never after a stop or once Live
+    /// ended). Other kinds are ignored; malformed frames are noted in the log.
+    fn on_media(&mut self, frame: &[u8]) {
+        match media::decode(frame) {
+            Ok((MediaKind::VoiceOut, _, _, payload)) => {
+                if self.live.on
+                    && !self.stopped
+                    && let Some(sink) = self.voice_sink.as_mut()
+                {
+                    sink.write(payload);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.log.push(format!("bad media frame: {e}")),
+        }
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -492,7 +612,12 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                // Live agent voice (VoiceOut) goes to the speaker sink; other
+                // binary kinds are ignored.
+                self.on_media(&frame);
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -579,6 +704,21 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(t) => {
                 if matches!(t.state.as_str(), "done" | "stopped") {
                     self.emit_clear();
+                }
+            }
+            BrainEvent::LiveState(s) => {
+                self.live.apply(s);
+                // Live is off (stopped, ended, or refused): nothing more plays.
+                if !self.live.on {
+                    self.clear_voice();
+                }
+            }
+            BrainEvent::LiveTranscript(_) => {}
+            BrainEvent::LiveActivity(a) => {
+                // Barge-in: the brain discarded its partial reply; the voice
+                // queued for it is dropped at once.
+                if a.who == LiveSpeaker::Agent && a.interrupted == Some(true) {
+                    self.flush_voice();
                 }
             }
             BrainEvent::Other(_) => {}
@@ -996,7 +1136,11 @@ impl<T: Transport> Client<T> {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
+                // Esc twice stops everything: Live ends with it, the speaker
+                // is flushed and dropped, and the brain ends Live on the NACK.
                 self.stopped = true;
+                self.live.reset();
+                self.clear_voice();
                 self.emit_clear();
                 NackScope::Escape
             }
@@ -1045,9 +1189,11 @@ impl<T: Transport> Client<T> {
     }
 }
 
-/// Exit, an error or a panic: never leave a key or button down.
+/// Exit, an error or a panic: never leave a key or button down, and never
+/// leave the speaker running.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
+        self.clear_voice();
         self.emit_clear();
         let _ = self.release_input();
     }
@@ -1056,6 +1202,8 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn audio_goes_only_into_a_session_with_its_own_sequence() {
@@ -1090,6 +1238,195 @@ mod tests {
             .collect();
         assert_eq!(audio, [(1, vec![1, 2]), (2, vec![3, 4, 5, 6])]);
         assert!(matches!(got.last(), Some(Incoming::Text(t)) if t.contains("\"input.audio.end\"")));
+    }
+
+    #[derive(Default)]
+    struct FakeVoice {
+        written: Vec<Vec<u8>>,
+        flushed: usize,
+        live: Arc<AtomicBool>,
+    }
+
+    impl VoiceSink for FakeVoice {
+        fn write(&mut self, pcm: &[u8]) {
+            self.written.push(pcm.to_vec());
+        }
+        fn clear(&mut self) {
+            self.flushed += 1;
+        }
+    }
+
+    impl Drop for FakeVoice {
+        fn drop(&mut self) {
+            self.live.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn live_brain_setup() -> (
+        Client<crate::transport::MemTransport>,
+        crate::transport::MemTransport,
+        Arc<AtomicBool>,
+    ) {
+        use crate::transport::mem_pair;
+        let (transport, mut brain) = mem_pair();
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        let mut c = Client::new(ClientConfig::new("test"), transport, crate::fakes::backends(None).0);
+        assert!(c.start_live(None, false).unwrap_err().contains("no session"));
+        assert!(!c.stop_live().unwrap(), "nothing asked: no live.stop is sent");
+        c.start(Duration::from_secs(1)).unwrap();
+        let _create = brain.recv(Duration::from_secs(1)).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut voice = FakeVoice::default();
+        voice.live = alive.clone();
+        c.set_voice_sink(Box::new(voice));
+        (c, brain, alive)
+    }
+
+    fn next_text(brain: &mut crate::transport::MemTransport) -> Value {
+        match brain.recv(Duration::from_secs(1)).unwrap() {
+            Some(Incoming::Text(t)) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    fn voice_out(payload: &[u8]) -> Vec<u8> {
+        media::encode(MediaKind::VoiceOut, 0.5, 1, payload)
+    }
+
+    #[test]
+    fn live_start_stop_send_the_protocol_and_only_live_plays_voice() {
+        let (mut c, mut brain, alive) = {
+            let (mut c, brain, alive) = live_brain_setup();
+            // A fresh session with no Live asked for: stop_live sends nothing.
+            assert!(!c.stop_live().unwrap(), "nothing asked: no live.stop is sent");
+            (c, brain, alive)
+        };
+
+        c.start_live(Some("fake:fixture"), true).unwrap();
+        assert!(c.live_wanted() && !c.live_active());
+        let start = next_text(&mut brain);
+        assert_eq!(start["type"], json!("live.start"));
+        assert_eq!(start["data"], json!({"provider": "fake:fixture", "speak": true}));
+
+        // live.state on: frames at 2 fps, audio rate 24000.
+        let on = json!({"on": true, "provider": "fake:fixture", "fps": 2, "audio_rate": 24000});
+        brain
+            .send_text(encode(ev::LIVE_STATE, Some("s_1"), 1.0, 2, &on))
+            .unwrap();
+        assert!(matches!(
+            c.pump(Duration::from_secs(1)).unwrap(),
+            Some(BrainEvent::LiveState(_))
+        ));
+        assert!(c.live_active() && !c.live_wanted());
+        assert_eq!(c.live_fps(), 2.0);
+        assert_eq!(c.live_session().provider.as_deref(), Some("fake:fixture"));
+
+        // VoiceOut reaches the speaker only while Live is on.
+        brain.send_binary(voice_out(&[1, 0, 2, 0])).unwrap();
+        assert_eq!(c.pump(Duration::from_secs(1)).unwrap(), None);
+        brain.send_binary(voice_out(&[3, 0])).unwrap();
+        assert_eq!(c.pump(Duration::from_secs(1)).unwrap(), None);
+
+        // Barge-in flushes queued voice but keeps the speaker.
+        let interrupted = json!({"who": "agent", "active": false, "interrupted": true});
+        brain
+            .send_text(encode(ev::LIVE_ACTIVITY, Some("s_1"), 2.0, 3, &interrupted))
+            .unwrap();
+        assert!(matches!(
+            c.pump(Duration::from_secs(1)).unwrap(),
+            Some(BrainEvent::LiveActivity(_))
+        ));
+        assert!(alive.load(Ordering::SeqCst), "the speaker stays open during Live");
+        brain.send_binary(voice_out(&[5, 0])).unwrap();
+        let _ = c.pump(Duration::from_secs(1)).unwrap();
+
+        // live.state off: Live is off, the speaker is dropped, voice is dropped.
+        let off = json!({"on": false, "provider": "fake:fixture"});
+        brain
+            .send_text(encode(ev::LIVE_STATE, Some("s_1"), 3.0, 4, &off))
+            .unwrap();
+        assert!(matches!(
+            c.pump(Duration::from_secs(1)).unwrap(),
+            Some(BrainEvent::LiveState(_))
+        ));
+        assert!(!c.live_active() && !alive.load(Ordering::SeqCst));
+        brain.send_binary(voice_out(&[7, 0])).unwrap();
+        let _ = c.pump(Duration::from_secs(1)).unwrap();
+        // The brain already ended Live: stop_live sends nothing.
+        assert!(!c.stop_live().unwrap());
+
+        // A second start and a user stop: live.stop goes out and flushes.
+        c.start_live(None, false).unwrap();
+        assert_eq!(next_text(&mut brain)["data"], json!({"speak": false}));
+        let on = json!({"on": true, "provider": "fake:fixture", "fps": 1});
+        brain
+            .send_text(encode(ev::LIVE_STATE, Some("s_1"), 4.0, 5, &on))
+            .unwrap();
+        let _ = c.pump(Duration::from_secs(1)).unwrap();
+        assert!(c.stop_live().unwrap());
+        let stop = next_text(&mut brain);
+        assert_eq!(stop["type"], json!("live.stop"));
+        assert_eq!(stop["data"], json!({}));
+        assert!(!c.live_active() && !c.stop_live().unwrap(), "one live.stop per Live");
+    }
+
+    #[test]
+    fn esc_twice_and_live_errors_end_live_and_release_voice() {
+        let (mut c, mut brain, alive) = live_brain_setup();
+        c.start_live(Some("fake:fixture"), true).unwrap();
+        let _ = next_text(&mut brain);
+        let on = json!({"on": true, "provider": "fake:fixture", "fps": 1});
+        brain
+            .send_text(encode(ev::LIVE_STATE, Some("s_1"), 1.0, 2, &on))
+            .unwrap();
+        let _ = c.pump(Duration::from_secs(1)).unwrap();
+        brain.send_binary(voice_out(&[1, 0])).unwrap();
+        let _ = c.pump(Duration::from_secs(1)).unwrap();
+
+        // Esc twice (KillAll): the session stops, Live is off at once, the
+        // speaker is dropped and the NACK goes out with scope escape.
+        let esc = |t: f64| UserEvent {
+            kind: crate::safety::UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        assert_eq!(c.on_user_event(esc(0.1)).unwrap(), Decision::Ignore);
+        assert!(c.live_active());
+        assert_eq!(c.on_user_event(esc(0.4)).unwrap(), Decision::KillAll);
+        assert!(c.stopped() && !c.live_active() && !c.live_wanted() && !alive.load(Ordering::SeqCst));
+        let nack = next_text(&mut brain);
+        assert_eq!(nack["type"], json!("computer.input.nack"));
+        assert_eq!(nack["data"]["scope"], json!("escape"));
+        // After the stop a late VoiceOut plays nothing and stop_live sends nothing.
+        brain.send_binary(voice_out(&[9, 0])).unwrap();
+        let _ = c.pump(Duration::from_millis(50));
+        assert!(!c.stop_live().unwrap());
+        assert!(
+            c.start_live(Some("fake:fixture"), true).is_err(),
+            "a stopped session never starts Live"
+        );
+
+        // An error on live.state (missing key) is kept and ends Live.
+        let (mut c, mut brain, alive) = live_brain_setup();
+        c.start_live(Some("gemini-live:gemini-live-1"), true).unwrap();
+        let _ = next_text(&mut brain);
+        let failed = json!({"on": false, "provider": "gemini-live:gemini-live-1",
+            "error": "no Gemini API key (set GEMINI_API_KEY)"});
+        brain
+            .send_text(encode(ev::LIVE_STATE, Some("s_1"), 1.0, 2, &failed))
+            .unwrap();
+        assert!(matches!(
+            c.pump(Duration::from_secs(1)).unwrap(),
+            Some(BrainEvent::LiveState(_))
+        ));
+        assert!(!c.live_active() && !c.live_wanted() && !alive.load(Ordering::SeqCst));
+        assert_eq!(
+            c.live_session().error.as_deref(),
+            Some("no Gemini API key (set GEMINI_API_KEY)")
+        );
     }
 
     #[test]

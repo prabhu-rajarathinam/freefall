@@ -335,6 +335,18 @@ pub struct AxResult {
     pub frame: Option<[u32; 2]>,
 }
 
+/// `live.start`: the app that started the brain picks the Live model; any
+/// other client picks only what the brain's config allows. Spoken replies are
+/// opt-in: anything but `true` keeps the agent's voice silent (transcripts
+/// still arrive).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
+}
+
 // ------------------------------------------------------------------ brain -> client
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -454,6 +466,57 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+/// `live.state`: the brain's answer to `live.start` / `live.stop`, and news
+/// that a Live session ended. `on` is the state; `fps` is the frame rate the
+/// brain asks the client to send changed frames at while Live is on;
+/// `audio_rate` is the PCM rate of `VoiceOut` (24000); `error` says why Live
+/// did not start or ended.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Who a Live transcript or activity belongs to: the user or the agent.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LiveSpeaker {
+    User,
+    Agent,
+}
+
+impl LiveSpeaker {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveSpeaker::User => "user",
+            LiveSpeaker::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    pub role: LiveSpeaker,
+    pub text: String,
+    #[serde(rename = "final", default, skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: LiveSpeaker,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -466,6 +529,9 @@ pub enum BrainEvent {
     AxQuery(AxQuery),
     InkDraw(InkDraw),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -495,6 +561,9 @@ impl BrainEvent {
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -516,6 +585,7 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn modes_use_wire_names() {
@@ -553,5 +623,74 @@ mod tests {
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
+    }
+
+    #[test]
+    fn live_events_parse_into_typed_variants() {
+        let on = r#"{"type":"live.state","id":"e","session":"s","ts":1,
+            "data":{"on":true,"provider":"fake:fixture","fps":1,"audio_rate":24000}}"#;
+        match BrainEvent::parse(on).unwrap() {
+            BrainEvent::LiveState(s) => {
+                assert!(s.on && s.error.is_none());
+                assert_eq!(s.provider.as_deref(), Some("fake:fixture"));
+                assert_eq!((s.fps, s.audio_rate), (Some(1.0), Some(24000)));
+            }
+            other => panic!("{other:?}"),
+        }
+        let off = r#"{"type":"live.state","data":{"on":false,"provider":"gemini-live:gemini-4-live","error":"no Gemini API key"}}"#;
+        match BrainEvent::parse(off).unwrap() {
+            BrainEvent::LiveState(s) => {
+                assert!(!s.on);
+                assert_eq!(s.error.as_deref(), Some("no Gemini API key"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let user = r#"{"type":"live.transcript","data":{"role":"user","text":"open it","final":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(user).unwrap(),
+            BrainEvent::LiveTranscript(LiveTranscript {
+                role: LiveSpeaker::User,
+                text: "open it".into(),
+                is_final: Some(true),
+            })
+        );
+        let agent = r#"{"type":"live.transcript","data":{"role":"agent","text":"Opening"}}"#;
+        assert_eq!(
+            BrainEvent::parse(agent).unwrap(),
+            BrainEvent::LiveTranscript(LiveTranscript {
+                role: LiveSpeaker::Agent,
+                text: "Opening".into(),
+                is_final: None,
+            })
+        );
+        let act = r#"{"type":"live.activity","data":{"who":"agent","active":false,"interrupted":true}}"#;
+        assert_eq!(
+            BrainEvent::parse(act).unwrap(),
+            BrainEvent::LiveActivity(LiveActivity {
+                who: LiveSpeaker::Agent,
+                active: false,
+                interrupted: Some(true),
+            })
+        );
+        // A malformed live payload is an error, never silently `Other`.
+        assert!(BrainEvent::parse(r#"{"type":"live.state","data":{"fps":1}}"#).is_err());
+        assert!(BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"nobody","text":"x"}}"#).is_err());
+    }
+
+    #[test]
+    fn live_start_omits_unset_options() {
+        assert_eq!(serde_json::to_value(LiveStart::default()).unwrap(), json!({}));
+        let start = LiveStart {
+            provider: Some("gemini-live:gemini-live-1".into()),
+            speak: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(&start).unwrap(),
+            json!({"provider": "gemini-live:gemini-live-1", "speak": true})
+        );
+        let back: LiveStart = serde_json::from_value(json!({"provider": null, "speak": null})).unwrap();
+        assert_eq!(back, LiveStart::default());
+        assert_eq!(LiveSpeaker::User.as_str(), "user");
+        assert_eq!(LiveSpeaker::Agent.as_str(), "agent");
     }
 }

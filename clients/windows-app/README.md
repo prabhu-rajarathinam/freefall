@@ -32,7 +32,7 @@ starting another.
 ## What it does
 
 - **Tray icon** with a menu: Show Freefall, the mode (Dry-run, Background,
-  Guide, Drive), Stop, Settings, Quit. Left click shows or hides the window.
+  Guide, Drive), Live (a toggle), Stop, Settings, Quit. Left click shows or hides the window.
   The tooltip carries the status. Quit always asks; a running task is stopped
   first, and the brain the app started stops with it. The tray, taskbar,
   window and dialog icons are Freefall's own (see App icon below).
@@ -110,7 +110,9 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
 - Settings live in `%APPDATA%\Freefall\windows-app.json`: the planner
   (`provider:model`, given to the brain as `FREEFALL_PROVIDER`),
   speech-to-text (`FREEFALL_STT`; typed, or set by **Use** in the local
-  speech models panel on the right of Settings), safety confirmations (on by default; off
+  speech models panel on the right of Settings), the Live provider
+  (`FREEFALL_LIVE_PROVIDER`, empty for `gemini-live:gemini-live-1`; see
+  **Live mode**), safety confirmations (on by default; off
   tells the brain this app started `confirmations: false`, and quit and close
   shortcuts still ask), launch at login, spoken replies (off by default),
   privacy (full screen or Private with the app's name), the hotkey, the brain
@@ -272,6 +274,94 @@ or fails, the log says why once and the app keeps running. The module is
 `src/speech.rs`; the Windows voice needs a desktop session with an audio
 output device.
 
+## Live mode
+
+**Live** (off by default) is an always-on realtime session with one Live
+model: it hears you continuously and sees the screen while Live is on, and
+acts through the brain's same safety gate and mode (README: Live mode). Turn
+it on and off with **Start Live** in the window, the **Live** item in the tray
+menu, or the tray's **Stop**. While Live runs, the status line shows the
+mode it is acting in and the Live line reads **Connecting...**, **Live:
+&lt;model&gt; · &lt;fps&gt; fps**, **Muted: ...** or **Stopped** (the reason,
+such as a missing key, is shown under it);
+below it are **Listening...** / **Agent speaking...** and the latest
+`You: ...` and `Agent: ...` lines from `live.transcript`. **Mute mic** pauses
+microphone audio while the session stays on (the agent's voice keeps
+playing); unmuting resumes it on the same audio sequence.
+
+- **Provider and key.** Settings > **Live provider (optional)** takes
+  `gemini-live:<model>` (for example `gemini-live:gemini-4-live`),
+  `gemini-duplex:<model>` or `openai-realtime:<model>`; empty means
+  `gemini-live:gemini-live-1`. The app offers only Gemini Live and OpenAI
+  Realtime vendors (the experimental Qwen stub and the offline `fake:` model
+  are not offered; `fake:` is accepted only in `--fake` runs). The value goes
+  to the brain the app starts as `FREEFALL_LIVE_PROVIDER` and in `live.start`.
+  Gemini Live needs `GEMINI_API_KEY`, OpenAI Realtime needs
+  `OPENAI_API_KEY`: the same keys the app already keeps in Windows Credential
+  Manager and hands only to the brain it starts. Before anything opens, the
+  app checks the provider, the key and Speech-to-text; a missing key fails
+  clearly ("Live needs GEMINI_API_KEY for ... Save it in Settings > API key")
+  and Live stays off. With **Speak replies** off (the default) `live.start`
+  sends `speak: false`: transcripts and actions still arrive, the model's
+  voice is not played. Live is refused while Speech-to-text keeps the voice on
+  this computer (`whisper-local`, or the local `parakeet`/`canary`/`whisper:`
+  models): Live streams the microphone to its model. A brain the app did not
+  start keeps its own keys and config: the app sends the provider and shows
+  the brain's `live.state` error (for example its egress refusal) if it says
+  no.
+- **Consent.** Live starts through the same worker, consent gate and session
+  as any task: the recipients dialog now includes the Live model's company
+  (Google or OpenAI) before the first Live frame or microphone audio. Drive
+  still needs the typed word `drive` in its dialog on every Live start, and
+  Live never selects Drive or answers a consent question. Background still
+  needs Private mode. While Live runs, Send and push-to-talk refuse ("A task
+  is running. Stop it first."); `say:` replies are not also read by the
+  Windows built-in voice while Live is on.
+- **What goes over the wire.** On the open session the app sends
+  `live.start {provider, speak}`. On `live.state on` it streams the
+  microphone continuously as `AudioIn` binary frames (PCM16, 24 kHz, mono,
+  30 ms chunks: the same WASAPI capture and `voice` pipeline as push to talk,
+  one audio sequence), sends a screen frame at the brain's requested rate
+  (`fps` in `live.state`, clamped to 0.1-10; 1 when absent) while Live is
+  on, and plays incoming `VoiceOut` frames (PCM16, 24 kHz, mono) through
+  WASAPI shared-mode playback to the default render device
+  (`src/win/audio_out.rs` on the Windows crate side; resampled to the device
+  mix format by `freefall_client_core::playback`, bounded queue, silence on
+  underrun). `live.activity` with `interrupted` (barge-in) flushes the queued
+  voice at once; `live.state off` drops the speaker. Commands, confirmations
+  and accessibility queries from the Live model go through the same session
+  as planner tasks. `live.transcript` and `live.activity` update the window;
+  final transcripts and `live: on/off` lines go to the log.
+- **Stopping.** The Live toggle, **Stop** (window or tray), **Esc twice**
+  (the same low-level hook monitor as tasks; the brain also ends Live on the
+  escape NACK), a mode change, closing the task window and Quit all end Live
+  immediately: the microphone closes, the speaker is flushed and dropped
+  (its device is stopped and the thread joined), `live.stop` goes out (unless
+  Esc twice already ended it) and the brain's `live.state off` is read before
+  the run finishes. A `live.state off` with an error (missing key, provider
+  down) ends Live with that message in the window. If the microphone or
+  speaker cannot open, Live says why; a speaker that fails to open turns
+  Live voice off and Live carries on with transcripts.
+- **Command line.** `freefall-windows --live [--live-provider SPEC] [--speak]`
+  runs the same Live session headless: as the README says, it sends no
+  microphone audio (no speaker either), so Live sees the screen but does not
+  hear or speak; `--fake --live --live-provider fake:fixture` works against a
+  brain with the offline fake Live model. `freefall-linux --live` is headless
+  in the same way.
+- **Limits.** Real-model Live (Gemini Live, OpenAI Realtime) has not been
+  smoke-tested from this app here; the shared session, streaming, stopping
+  and voice path are covered by unit and stub-brain tests. The WASAPI speaker
+  (`freefall-windows::win::audio_out`) has an ignored real-device smoke test
+  (`cargo test --manifest-path clients/Cargo.toml -p freefall-windows --lib
+  -- --ignored audio_out`): it opens the default render device, plays
+  silence, flushes and closes promptly; it passed on the development machine
+  and needs an audio output device. Live uses the default recording and
+  playback devices only (no pickers). The Live-to-speaker path is 16-bit PCM
+  at 24 kHz from the brain; the device buffer is 100 ms. Qwen Omni is not
+  offered. There is no Live session time limit in the app: it runs until
+  stopped or the brain ends it. No overlay "speaking/listening" companion
+  state beyond the window's Live line.
+
 ## Overlay / Guide drawing
 
 `src/overlay.rs` is the companion overlay: the Windows window that shows ink
@@ -364,8 +454,11 @@ highlight and warm glow on a midnight rounded square. It is generated by
 
 ## Still missing compared with the macOS app
 
-- Live mode. Spoken replies use the Windows built-in voice only: there is no
-  cloud voice and no Settings voice picker.
+- Live mode is a preview (see **Live mode** above): no Qwen Omni, no
+  microphone or speaker device picker, no cloud voice for `say:` replies, and
+  real-model Live has not been measured or smoke-tested here. Spoken replies
+  use the Windows built-in voice only: there is no cloud voice and no
+  Settings voice picker.
 - Command results and log lines show when a task ends (the shared runner
   reports them then); replies (`say:`) stream as they arrive.
 - Follow-up turns in one session (each Send is one session, as the CLI's
