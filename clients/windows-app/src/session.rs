@@ -157,7 +157,7 @@ pub struct Request {
 /// `confirmations` for session.create: false only when the user turned
 /// safety confirmations off and the brain is the app's own (it proved the
 /// owner token, so only it honours false). An unverified brain keeps them
-/// on, so nothing is sent for it. Quit and close shortcuts always ask.
+/// on, so nothing is sent for it.
 pub fn confirmations_field(setting: bool, owner_started: bool) -> Option<bool> {
     (!setting && owner_started).then_some(false)
 }

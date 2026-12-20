@@ -1,7 +1,8 @@
-"""Quitting an app and closing a window or tab always ask, even at risk 0,
-like deleting: cmd+q and cmd+w on macOS; alt+f4, ctrl+f4, ctrl+w and ctrl+q
-on Windows and Linux. Before, the gate allowed them in every acting mode
-whenever the decider scored them low."""
+"""Quitting an app and closing a window or tab ask, even at risk 0, like
+deleting: cmd+q and cmd+w on macOS; alt+f4, ctrl+f4, ctrl+w and ctrl+q on
+Windows and Linux. With confirmations off every confirm runs, these
+included. Before, the gate allowed them in every acting mode whenever the
+decider scored them low."""
 
 import asyncio
 
@@ -45,11 +46,12 @@ def test_quit_and_close_confirm_at_risk_zero_without_asking_the_decider(monkeypa
     v = asyncio.run(SafetyGate(decider, platform=platform).check(parse_line(f"press {combo}")))
     assert v.action == "confirm" and v.reason.startswith("quits or closes:"), (combo, v)
     assert not decider.calls  # a rule, not a score
-    # Losing unsaved work is not something the confirmations switch allows:
-    # with confirmations off these still ask.
+    # With confirmations off every confirm runs, close shortcuts included.
     off = SafetyGate(FakeDecider({"risk": 0}), platform=platform, confirmations=False)
     v = asyncio.run(off.check(parse_line(f"press {combo}")))
-    assert v.action == "confirm" and v.reason.startswith("quits or closes:"), (combo, v)
+    assert (
+        v.action == "allow" and v.reason.startswith("quits or closes:") and v.reason.endswith("(confirmations off)")
+    ), (combo, v)
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
@@ -138,11 +140,11 @@ def test_reported_names_map_to_the_gate_names(monkeypatch):
 
 
 @pytest.mark.parametrize("platform, reported, line", [("windows", ["alt"], "press f4"), ("linux", ["ctrl"], "press w")])
-def test_a_reported_close_still_asks_with_confirmations_off(monkeypatch, platform, reported, line):
+def test_a_reported_close_runs_with_confirmations_off(monkeypatch, platform, reported, line):
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(reported, [line], confirmations=False, platform=platform)
-    assert verdicts[0].action == "deny" and verdicts[0].reason.startswith("quits or closes:")
-    assert asked and asked[0][0] == line
+    assert verdicts[0].action == "allow" and verdicts[0].reason.startswith("quits or closes:")
+    assert asked == []
 
 
 @pytest.mark.parametrize(
@@ -157,20 +159,18 @@ def test_a_reported_close_still_asks_with_confirmations_off(monkeypatch, platfor
         ("linux", ["hold ctrl", "hold delete", "press w"]),
     ],
 )
-def test_a_close_named_after_another_rule_still_asks_with_confirmations_off(monkeypatch, platform, lines):
+def test_a_close_named_after_another_rule_runs_with_confirmations_off(monkeypatch, platform, lines):
     """Another rule (multiline text, a delete combo) reads the line first;
-    the close inside it must still ask with confirmations off. Nobody answers
-    here, so asking ends in a refusal."""
+    with confirmations off the whole line still runs."""
     as_brain_host(monkeypatch, platform)
     verdicts = asyncio.run(in_order(gate(platform, confirmations=False), lines))
-    *before, last = verdicts
-    assert all(v.action == "allow" for v in before), [(v.action, v.reason) for v in before]
-    assert last.action == "deny" and last.reason.startswith("quits or closes:"), (lines, last)
+    assert all(v.action == "allow" for v in verdicts), [(v.action, v.reason) for v in verdicts]
+    assert verdicts[-1].reason.endswith("(confirmations off)"), (lines, verdicts[-1])
 
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])
 def test_a_reported_ctrl_send_does_not_ask_with_confirmations_off(monkeypatch, platform):
-    # Only quit and close override the switch; a send shortcut follows it.
+    # A send shortcut follows the switch like every other confirm.
     as_brain_host(monkeypatch, platform)
     verdicts, asked = wire_check(["ctrl"], ["press enter"], confirmations=False, platform=platform)
     assert verdicts[0].action == "allow" and verdicts[0].reason.startswith("sends:") and asked == []

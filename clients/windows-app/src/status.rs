@@ -61,8 +61,8 @@ pub fn headline(brain: &Brain, running: Option<Mode>, confirmations: bool) -> St
 /// are on, the persistent warning while they are off.
 pub fn confirmations_warning(confirmations: bool) -> Option<&'static str> {
     (!confirmations).then_some(
-        "Safety confirmations are OFF: the brain skips asking before send, delete, pay and credentials. \
-         Quitting an app or closing a window or tab still asks.",
+        "Safety confirmations are OFF: the brain skips asking before send, delete, pay, credentials and quit or close. \
+         Only hard deny rules still stop it.",
     )
 }
 

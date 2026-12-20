@@ -39,8 +39,7 @@ the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
 `confirmations=False` (the user turned confirmations off) turns every
-`confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
-which still ask; deny rules still apply.
+`confirm` into `allow`; deny rules still apply.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -824,9 +823,8 @@ WINDOWS_SYSTEM_COMBOS = [{"cmd", "r"}, {"cmd", "l"}]
 SYSTEM_REASON = "opens Run or locks the PC"
 # Quitting an app and closing a window or tab can lose unsaved work and
 # whatever the window held, and the model cannot see what that is: these ask
-# at any risk score, like deleting, and also with confirmations off (the
-# switch is not meant to allow losing unsaved work). A chord that contains
-# one asks too (cmd+shift+q logs out, cmd+option+w closes every window).
+# at any risk score, like deleting. A chord that contains one asks too
+# (cmd+shift+q logs out, cmd+option+w closes every window).
 CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
 # Windows and Linux: Alt+F4 closes the window or app, Ctrl+F4 and Ctrl+W close
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
@@ -2240,8 +2238,8 @@ class SafetyGate:
         # assessed before earlier holds ran is checked again against the keys
         # held now, so `hold cmd` then `press delete` asks like `press
         # cmd+delete` even when both were assessed at once (public #332).
-        # Holding a key does not ask by itself. With confirmations off,
-        # only quit and close shortcuts ask; deny rules still hold.
+        # Holding a key does not ask by itself. With confirmations off
+        # every confirm runs; deny rules still hold.
         if v.action == "allow":
             again = self.rule_check(cmd)
             if again is not None and again.action != "allow":
@@ -2257,10 +2255,6 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations:
-            closes = self.closes(cmd)
-            if closes:
-                # Quit and close shortcuts ask even with confirmations off.
-                return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 

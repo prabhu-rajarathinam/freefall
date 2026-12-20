@@ -35,8 +35,7 @@ pub const CONFIRM_LABEL: &str = "Ask before risky actions (send, delete, pay, cr
 
 /// One line under the confirmations checkbox: what on and off mean.
 pub const CONFIRM_NOTE: &str = "On: the brain asks before sends, deletes, payments and credentials, and unknown \
-                                key presses (quit and close always ask). Off: those run without asking; quit \
-                                and close and hard deny rules still ask.";
+                                key presses. Off: every action runs without asking; only hard deny rules still stop it.";
 
 /// The Finish button.
 pub const FINISH: &str = "Finish setup";

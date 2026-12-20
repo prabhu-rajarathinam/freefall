@@ -48,7 +48,7 @@ pub struct ClientConfig {
     /// `confirmations` in session.create. None: not sent, the brain keeps
     /// its own setting. false asks for no confirmations; only the brain this
     /// client proved the owner token to honours it (without the token it is
-    /// not sent), and quit and close shortcuts still ask.
+    /// not sent). Deny rules still apply.
     pub confirmations: Option<bool>,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.

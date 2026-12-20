@@ -1,6 +1,6 @@
-//! The listening/proceeding status HUD: a small always-on-top, click-through
-//! pill near the bottom-centre of the primary monitor that shows what
-//! Freefall is doing right now.
+//! The listening/proceeding status HUD: a small always-on-top, floating,
+//! draggable pill near the bottom-centre of the primary monitor that shows
+//! what Freefall is doing right now.
 //!
 //! The state machine ([`HudModel`], [`HudState`]) is OS-neutral and tested on
 //! any OS. The Windows window ([`Hud`]) is a small floating, layered,

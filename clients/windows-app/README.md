@@ -91,11 +91,11 @@ up", so it shows once after the update.
   Credential Manager). If it was already allowed from an earlier Setup, a
   reopened Setup needs no retyping; unticking turns it off again.
 - **Ask before risky actions** (on by default), mapped to `confirmations`.
-  On: the brain asks before sends, deletes, payments, credentials and
-  unknown key presses, and quitting or closing always asks. Off: the brain
-  the app started is told `confirmations: false`, so those run without
-  asking; quitting an app or closing a window or tab and hard deny rules
-  still ask (see Consent and the Drive rule below).
+  On: the brain asks before sends, deletes, payments, credentials, unknown
+  key presses and quit or close shortcuts. Off: the brain the app started is
+  told `confirmations: false`, so every action (quit and close included) runs
+  without asking; only hard deny rules still stop it (see Consent and the
+  Drive rule below).
 - **Buttons.** **Finish setup** validates, saves `setup_done = true` and
   `setup_version` = this app version, restarts the brain the app started if
   what it is given changed (or it is not running), and refreshes the window,
@@ -167,9 +167,9 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   task ends first) the answer is no at once. With **Safety confirmations** off
   in Settings, the app sends `confirmations: false` in `session.create` only
   to the brain it started (the one that proved the owner token): the brain
-  then skips the other confirmations, while quitting an app or closing a
-  window or tab still asks through the same dialog. A brain the app did not
-  start keeps its own setting (confirmations stay on). While the setting is
+  then runs every action without asking (hard deny rules still apply). A
+  brain the app did not start keeps its own setting (confirmations stay
+  on). While the setting is
   off, the status line, the tray tooltip and the Settings window persistently
   say **Safety confirmations are OFF**; the saved setting is kept as you set
   it and never flipped back silently. The dialog's logic is `src/confirm.rs`;
@@ -184,8 +184,8 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   speech models panel on the right of Settings), the Live provider
   (`FREEFALL_LIVE_PROVIDER`, empty for `gemini-live:gemini-live-1`; see
   **Live mode**), safety confirmations (on by default; off
-  tells the brain this app started `confirmations: false`, and quit and close
-  shortcuts still ask), Allow Drive mode (`allow_drive`, off by default;
+  tells the brain this app started `confirmations: false`, so every action
+  runs without asking and hard deny rules still apply), Allow Drive mode (`allow_drive`, off by default;
   turning it on in Settings needs the typed word `drive` once, turning it off
   returns to the per-task prompt), the one-time Setup state (`setup_done`,
   `setup_version`; missing in older files means Setup runs once), launch at

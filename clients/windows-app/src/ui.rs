@@ -2609,7 +2609,7 @@ fn save_settings(hwnd: HWND) {
         let confirm = if s.confirmations {
             ""
         } else {
-            " Safety confirmations are OFF: the brain skips its confirmations; quitting an app or closing a window still asks."
+            " Safety confirmations are OFF: every action runs without asking; only hard deny rules still apply."
         };
         let drive = if s.allow_drive {
             " Drive mode is allowed (you typed drive once); Drive stays selected after a task."

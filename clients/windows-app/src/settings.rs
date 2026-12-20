@@ -39,10 +39,10 @@ pub struct Settings {
     /// Speech-to-text (FREEFALL_STT); empty: the brain's config decides.
     pub stt: String,
     /// The user's choice for safety confirmations: on, the brain asks before
-    /// sending, deleting, paying and entering credentials; off, the app tells
-    /// the brain it started `confirmations: false` in session.create. Quit
-    /// and close shortcuts always ask, and a brain the app did not start
-    /// keeps its own setting.
+    /// sending, deleting, paying, entering credentials and quitting or
+    /// closing; off, the app tells the brain it started `confirmations: false`
+    /// in session.create, so every action runs without asking (deny rules
+    /// still apply). A brain the app did not start keeps its own setting.
     pub confirmations: bool,
     pub launch_at_login: bool,
     /// Private mode: share only this app's windows. None: the full screen.

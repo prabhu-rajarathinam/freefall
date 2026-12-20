@@ -103,8 +103,8 @@ const CONFIRM_COMBOS: &[&[&str]] = &[
 // Windows: Shift+Delete deletes files without the Recycle Bin.
 const WINDOWS_CONFIRM_COMBOS: &[&[&str]] = &[&["shift", "forwarddelete"]];
 // Quitting an app and closing a window or tab can lose unsaved work the
-// model cannot see: these ask at any risk score, and also with
-// confirmations off. A chord that contains one asks too (cmd+shift+q).
+// model cannot see: these ask at any risk score. A chord that contains one
+// asks too (cmd+shift+q).
 const CLOSE_COMBOS: &[&[&str]] = &[&["cmd", "q"], &["cmd", "w"]];
 // Windows and Linux: Alt+F4 closes the window or app, Ctrl+F4 and Ctrl+W
 // close a tab or document, Ctrl+Q quits.
@@ -431,17 +431,12 @@ impl Rules {
     }
 
     /// The confirmations-off step of `ordered_verdict`: with confirmations
-    /// off a `confirm` runs, except a quit or close shortcut, which still
-    /// asks (the switch is not meant to allow losing unsaved work). Deny
-    /// and allow pass through.
-    pub fn without_confirmations(&self, cmd: &Command, v: Verdict, held: &[String]) -> Verdict {
+    /// off a `confirm` runs. Deny and allow pass through.
+    pub fn without_confirmations(&self, _cmd: &Command, v: Verdict, _held: &[String]) -> Verdict {
         if v.action != Action::Confirm {
             return v;
         }
-        match self.closes(cmd, held) {
-            Some(reason) => Verdict::new(Action::Confirm, reason),
-            None => Verdict::new(Action::Allow, format!("{} (confirmations off)", v.reason)),
-        }
+        Verdict::new(Action::Allow, format!("{} (confirmations off)", v.reason))
     }
 
     /// Whether the command gets a risk score (rule 3).
@@ -611,19 +606,17 @@ mod tests {
     }
 
     #[test]
-    fn confirmations_off_still_asks_before_closing() {
+    fn confirmations_off_allows_every_confirm() {
         let mac = Rules::new(Platform::Macos);
         let ask = Verdict::new(Action::Confirm, "risk 0.90 >= 0.5");
-        let v = mac.without_confirmations(&press(&["cmd", "q"]), ask.clone(), &[]);
-        assert_eq!(
-            (v.action, v.reason.as_str()),
-            (Action::Confirm, "quits or closes: cmd+q")
-        );
-        let v = mac.without_confirmations(&press(&["cmd", "delete"]), ask.clone(), &[]);
-        assert_eq!(
-            (v.action, v.reason.as_str()),
-            (Action::Allow, "risk 0.90 >= 0.5 (confirmations off)")
-        );
+        for keys in [&["cmd", "q"][..], &["cmd", "w"], &["cmd", "delete"], &["cmd", "r"]] {
+            let v = mac.without_confirmations(&press(keys), ask.clone(), &[]);
+            assert_eq!(
+                (v.action, v.reason.as_str()),
+                (Action::Allow, "risk 0.90 >= 0.5 (confirmations off)"),
+                "{keys:?}"
+            );
+        }
         let deny = Verdict::new(Action::Deny, "dangerous shell text");
         assert_eq!(
             mac.without_confirmations(&press(&["cmd", "q"]), deny.clone(), &[]),

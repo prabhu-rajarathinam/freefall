@@ -94,15 +94,14 @@ def test_every_rule_case_gets_the_same_verdict(monkeypatch):
         if [got, r, o, x] != [c["v"], c["r"], c["o"], c.get("x")]:
             bad.append((c, got, r, o, x))
     assert not bad, f"{len(bad)} cases changed; {REGENERATE}: {bad[:5]}"
-    assert sum("x" in c for c in fixture()["cases"]) > 300, "the quit and close cases are missing"
+    assert not any("x" in c for c in fixture()["cases"]), "a confirm still asks with confirmations off"
 
 
 OFF_REASON = "risk 0.90 >= 0.5"  # the generator's confirm verdict
 
 
 def _confirmations_off(p: str, gate_held: list[str], cmd: dict, held: list[str]) -> str | None:
-    """A confirm with confirmations off: the reason when it still asks (a
-    quit or close shortcut), None when it runs."""
+    """A confirm with confirmations off: None when it runs."""
     gate = g.SafetyGate(platform=p, confirmations=False)
     gate.held = set(gate_held) | set(held)
     v = gate.ordered_verdict(_command(cmd), g.Verdict("confirm", OFF_REASON))

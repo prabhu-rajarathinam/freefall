@@ -40,6 +40,9 @@ def test_lock_and_run_always_confirm(combo):
     # locks the PC. Both ask whatever the risk score, like a send.
     v = gate.SafetyGate().rule_check(parse_line(f"press {combo}"))
     assert v.action == "confirm" and v.reason.startswith(gate.SYSTEM_REASON), v
+    # With confirmations off they run like every other confirm.
+    off = asyncio.run(gate.SafetyGate(confirmations=False).check(parse_line(f"press {combo}")))
+    assert off.action == "allow" and off.reason.startswith(gate.SYSTEM_REASON), off
 
 
 def test_lock_and_run_ask_when_typed_under_a_held_win_key():
