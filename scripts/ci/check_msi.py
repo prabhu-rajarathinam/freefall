@@ -17,7 +17,12 @@ what the sources say. It fails unless the package has:
     bin\\freefall-windows-app.exe (freefall.cmd stays for terminal use);
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
-  - the upgrade code of every earlier release, so it upgrades in place.
+  - the upgrade code of every earlier release, so it upgrades in place;
+  - the uninstall cleanup of the launch-at-login value the desktop app writes
+    (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Freefall): a
+    deferred, impersonated reg.exe custom action that runs on real uninstalls
+    only (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE), never a removal of the
+    shared Run key itself.
 On Windows it reads the MSI through msi.dll; elsewhere through msiinfo
 (msitools).
 
@@ -61,9 +66,15 @@ TABLES = (
     "Environment",
     "Dialog",
     "InstallUISequence",
+    "InstallExecuteSequence",
     "CustomAction",
+    "Registry",
     "Property",
 )
+# The launch-at-login value the desktop app writes for the user (login.rs):
+# HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Freefall.
+LOGIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+LOGIN_RUN_VALUE = "Freefall"
 VC_RUNTIME = re.compile(r"^(vcruntime\d+(_\d+)?|msvcp\d+(_\w+)?|vccorlib\d+|concrt\d+)\.dll$", re.IGNORECASE)
 
 Table = list[dict[str, str]]
@@ -239,6 +250,54 @@ def problems(tables: dict[str, Table]) -> list[str]:
     props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
         out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
+
+    # Launch at login: the app writes HKCU\...\Run\Freefall. Windows Installer
+    # can only remove a whole key on uninstall, and the Run key is shared, so
+    # the MSI removes just that value with a deferred, impersonated exe custom
+    # action (type 34, in-script, not no-impersonate; Return="ignore" adds the
+    # continue bit) on a real uninstall only.
+    def cleanup(c: dict[str, str]) -> bool:
+        target = c.get("Target", "").lower()
+        try:
+            kind = int(c.get("Type", "0"))
+        except ValueError:
+            return False
+        return (
+            kind & 0x3F == 34
+            and bool(kind & 0x400)  # deferred (in-script)
+            and not kind & 0x800  # impersonates the uninstalling user
+            and "reg.exe" in target
+            and " delete " in target
+            and f"hkcu\\{LOGIN_RUN_KEY}".lower() in target
+            and f"/v {LOGIN_RUN_VALUE.lower()}" in target
+            and c.get("Source") == "TARGETDIR"
+        )
+
+    cleanup_actions = [c for c in tables.get("CustomAction", []) if cleanup(c)]
+    if not cleanup_actions:
+        out.append(
+            "CustomAction table: no uninstall cleanup of the launch-at-login value "
+            f"HKCU\\{LOGIN_RUN_KEY}\\{LOGIN_RUN_VALUE}"
+        )
+    else:
+        names = {c["Action"] for c in cleanup_actions}
+        if not any(
+            a.get("Action") in names
+            and "REMOVE" in a.get("Condition", "").upper()
+            and "UPGRADINGPRODUCTCODE" in a.get("Condition", "").upper()
+            for a in tables.get("InstallExecuteSequence", [])
+        ):
+            out.append(
+                "InstallExecuteSequence table: the launch-at-login cleanup is not limited to real uninstalls "
+                '(expected REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)'
+            )
+    if any(
+        LOGIN_RUN_KEY.lower() in r.get("Key", "").lower() and r.get("Name", "") in ("-", "*")
+        for r in tables.get("Registry", [])
+    ):
+        out.append(
+            "Registry table: removes the whole shared Run key on uninstall; only the Freefall value may be removed"
+        )
     return out
 
 

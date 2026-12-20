@@ -134,6 +134,35 @@ WIXUI_MINIMAL_502 = {
 }
 
 
+def test_uninstall_removes_the_launch_at_login_value_for_this_user():
+    """The app writes HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Freefall
+    when launch at login is on (login.rs). The per-machine MSI cannot remove a
+    single value declaratively (Registry table '-' removes the whole key on
+    uninstall, and the Run key is shared with other apps), so a deferred action
+    impersonating the uninstalling user deletes just that value with reg.exe,
+    on real uninstalls only (not the old product's removal during an upgrade)."""
+    pkg = wxs().find(f"{W}Package")
+    actions = [a for a in pkg.findall(f"{W}CustomAction") if a.get("Id") == "RemoveLoginRunValue"]
+    assert len(actions) == 1, "one launch-at-login cleanup action"
+    action = actions[0]
+    assert action.get("Directory") == "TARGETDIR"
+    assert action.get("Execute") == "deferred" and action.get("Impersonate") == "yes"
+    assert action.get("Return") == "ignore", "the value is usually absent: never fail the uninstall"
+    command = action.get("ExeCommand", "")
+    assert "[System64Folder]reg.exe" in command and " delete " in command, command
+    assert r'"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"' in command, command
+    assert command.endswith("/v Freefall /f"), command
+    (sequence,) = pkg.findall(f"{W}InstallExecuteSequence")
+    (custom,) = sequence.findall(f"{W}Custom")
+    assert custom.get("Action") == "RemoveLoginRunValue"
+    assert custom.get("Before") == "RemoveFiles"
+    condition = custom.get("Condition", "")
+    assert 'REMOVE="ALL"' in condition and "NOT UPGRADINGPRODUCTCODE" in condition, condition
+    # Never the shared Run key itself (the /v Freefall value delete above is
+    # the only removal; no declarative whole-key removal exists in the wxs).
+    assert not pkg.findall(f".//{W}RemoveRegistryKey")
+
+
 def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     assert f'[string] $WixVersion = "{WIXUI_MINIMAL_VERSION}"' in SCRIPT, "re-read the UI wixlib for the new WiX"
     ours = {kind: set() for kind in WIXUI_MINIMAL_502}
@@ -344,6 +373,8 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         "still lists Freefall after uninstall",
         "is still there after uninstall",
         "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
+        r'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        r"the launch-at-login value HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall is still there after uninstall",
     ):
         assert needle in CHECK, needle
 

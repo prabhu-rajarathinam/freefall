@@ -236,6 +236,42 @@ pub struct Recording {
 /// Opens the microphone, called once the user accepted the recipients.
 pub type MicStart = Box<dyn FnOnce() -> Result<Recording, String>>;
 
+/// An open [`Recording`] whose microphone is closed when it is dropped, so
+/// leaving [`record`] early after the microphone opened (for example when the
+/// Enter thread cannot start) never leaves the recording on.
+struct MicGuard {
+    chunks: Receiver<Vec<u8>>,
+    /// Taken by [`MicGuard::stop`] or by `Drop`, so the closer runs once.
+    stop: Option<Box<dyn FnOnce() -> Result<(), String>>>,
+}
+
+impl MicGuard {
+    fn new(rec: Recording) -> Self {
+        MicGuard {
+            chunks: rec.chunks,
+            stop: Some(rec.stop),
+        }
+    }
+
+    /// Closes the microphone (once) and reports why not.
+    fn stop(&mut self) -> Result<(), String> {
+        match self.stop.take() {
+            Some(stop) => stop(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for MicGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            // The early error path is already reporting why the run is ending;
+            // the microphone is closed whatever its closer says.
+            let _ = stop();
+        }
+    }
+}
+
 /// Waits for Enter; runs on a thread of its own while the session goes on.
 pub type WaitEnter = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
@@ -310,6 +346,14 @@ fn send_audio<T: Transport>(c: &mut Client<T>, chunks: &[Vec<u8>]) -> Result<usi
     Ok(chunks.iter().map(Vec::len).sum())
 }
 
+/// The most audio one spoken request may send: [`voice::MAX_TALK_S`] seconds
+/// of 24 kHz PCM16, the brain's own cap. A chunk that would go past it is
+/// not sent and capture ends there, so the brain never sees an overflow and
+/// drops the whole recording.
+fn talk_limit_bytes() -> usize {
+    voice::MAX_TALK_S as usize * 1000 * voice::BYTES_PER_MS
+}
+
 /// Record until Enter, sending each chunk as it comes, while the session
 /// keeps reading the brain (it closes a socket that leaves its pings
 /// unanswered). Esc twice also ends the recording, and then nothing more
@@ -321,7 +365,22 @@ fn record<T: Transport>(
     printed_says: &mut usize,
     output: &mut impl FnMut(String),
 ) -> Result<usize, String> {
-    let rec = start()?;
+    record_capped(c, start, enter, printed_says, output, talk_limit_bytes())
+}
+
+/// [`record`] with the byte limit passed in, so tests can reach the limit
+/// without holding a microphone for two minutes.
+fn record_capped<T: Transport>(
+    c: &mut Client<T>,
+    start: MicStart,
+    enter: WaitEnter,
+    printed_says: &mut usize,
+    output: &mut impl FnMut(String),
+    limit: usize,
+) -> Result<usize, String> {
+    // A guard, not a bare Recording: if anything below returns early (the
+    // Enter thread cannot start), dropping it closes the microphone.
+    let mut rec = MicGuard::new(start()?);
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("freefall-voice-enter".into())
@@ -333,11 +392,20 @@ fn record<T: Transport>(
     // desktop app shows "Listening" when it arrives, after the mic really opened.
     output(LISTENING.to_string());
     let mut sent = 0;
+    let mut limited = false;
     let mut live = || -> Result<(), String> {
         loop {
             for chunk in rec.chunks.try_iter() {
+                if sent + chunk.len() > limit {
+                    limited = true;
+                    return Ok(());
+                }
                 c.send_audio(&chunk)?;
                 sent += chunk.len();
+                if sent >= limit {
+                    limited = true;
+                    return Ok(());
+                }
             }
             match done_rx.try_recv() {
                 Ok(result) => return result,
@@ -354,11 +422,21 @@ fn record<T: Transport>(
     };
     let recorded = live();
     // The microphone closes whatever happened; the rest of the audio goes
-    // out only when the recording ended well.
-    let stopped = (rec.stop)();
+    // out only when the recording ended well and under the limit.
+    let stopped = rec.stop();
     recorded?;
     stopped?;
     if c.stopped() {
+        return Ok(sent);
+    }
+    if limited {
+        // The limit is the brain's own cap: send what was captured and the
+        // end; anything after the limit would make the brain drop it all.
+        output(format!(
+            "voice: reached the {} s limit; recording stopped and the audio so far sent",
+            voice::MAX_TALK_S
+        ));
+        c.end_audio()?;
         return Ok(sent);
     }
     let rest: Vec<Vec<u8>> = rec.chunks.try_iter().collect();
@@ -1652,6 +1730,24 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_dropped_early_stops_the_microphone() {
+        // The Enter-thread spawn in `record` failing returns before the
+        // explicit stop: dropping the guard must close the microphone.
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let open = fake_mic(Vec::new(), log.clone());
+        let mic = MicGuard::new(open().unwrap());
+        drop(mic);
+        assert_eq!(*log.borrow(), ["open", "close"], "drop closes the microphone");
+
+        // The normal path stops it once, and the guard does not stop it again.
+        log.borrow_mut().clear();
+        let open = fake_mic(Vec::new(), log.clone());
+        let mut mic = MicGuard::new(open().unwrap());
+        assert!(mic.stop().is_ok());
+        assert_eq!(*log.borrow(), ["open", "close"], "stop closes the microphone once");
+    }
+
+    #[test]
     fn the_microphone_opens_only_after_the_recipients_yes_and_with_a_terminal() {
         let path = consent_file("mic");
         let args = |url: &str| parse_args(&s(&["--brain", url, "--voice", "--seconds", "5"])).unwrap();
@@ -1720,6 +1816,101 @@ mod tests {
         assert_eq!(brain.join().unwrap().order, "s");
         assert_eq!(*log.borrow(), ["open", "close"]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn holding_the_microphone_to_the_limit_stops_capture_and_ends_the_audio() {
+        use crate::media::{self, MediaKind};
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        assert_eq!(voice::MAX_TALK_S, 120, "the brain's MAX_TALK_S");
+        assert_eq!(talk_limit_bytes(), 24_000 * 2 * 120, "the brain's byte cap");
+
+        // A brain that answers session.created and records what audio arrived
+        // before input.audio.end.
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            assert!(create.contains(ev::SESSION_CREATE), "{create}");
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            let mut audio = 0usize;
+            let mut chunks = 0usize;
+            let mut ended = false;
+            while let Ok(Some(msg)) = brain.recv(Duration::from_secs(5)) {
+                match msg {
+                    Incoming::Binary(b) => {
+                        let (kind, _, _, payload) = media::decode(&b).unwrap();
+                        assert_eq!(kind, MediaKind::AudioIn);
+                        chunks += 1;
+                        audio += payload.len();
+                    }
+                    Incoming::Text(t) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        if v["type"] == ev::INPUT_AUDIO_END {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Incoming::Closed => break,
+                }
+            }
+            (audio, chunks, ended)
+        });
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        c.start(Duration::from_secs(5)).unwrap();
+        // A microphone with ten 40-byte chunks ready and an Enter that never
+        // comes: only the 100-byte limit can end this recording.
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mic = fake_mic(vec![vec![7u8; 40]; 10], log.clone());
+        let enter: WaitEnter = Box::new(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(())
+        });
+        let mut printed = 0usize;
+        let mut out = Vec::new();
+        let sent = record_capped(&mut c, mic, enter, &mut printed, &mut |l| out.push(l), 100).unwrap();
+        assert_eq!(sent, 80, "two 40-byte chunks fit; the third would pass the limit");
+        assert!(out.contains(&LISTENING.to_string()), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|l| l.contains("limit") && l.contains(&voice::MAX_TALK_S.to_string())),
+            "the limit is reported clearly: {out:?}"
+        );
+        assert_eq!(*log.borrow(), ["open", "close"], "the microphone closed at the limit");
+        let (audio, chunks, ended) = brain_side.join().unwrap();
+        assert_eq!(
+            (audio, chunks, ended),
+            (80, 2, true),
+            "only audio under the limit was sent, then input.audio.end"
+        );
+    }
+
+    #[test]
+    fn a_voice_file_longer_than_the_limit_is_refused_before_connecting() {
+        // 121 s at 1 Hz mono PCM16 is a tiny file the duration check refuses.
+        let long = voice::wav_bytes(1, 1, &vec![0i16; voice::MAX_TALK_S as usize + 1]);
+        let file = wav_file("voice-file-long", &long);
+        let a = parse_args(&s(&[
+            "--fake",
+            "--brain",
+            "ws://127.0.0.1:1/v1/session",
+            "--voice-file",
+            file.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(
+            err.contains("121.0 s") && err.contains("longer than the 120 s limit"),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

@@ -19,6 +19,10 @@ pub enum Brain {
     },
 }
 
+/// The warning shown in the status line, the tray tooltip and Settings while
+/// the "Safety confirmations" setting is off.
+pub const CONFIRMATIONS_OFF: &str = "Safety confirmations are OFF";
+
 /// The status line.
 pub fn readiness(brain: &Brain, running: Option<Mode>) -> String {
     match (brain, running) {
@@ -28,6 +32,28 @@ pub fn readiness(brain: &Brain, running: Option<Mode>) -> String {
         (Brain::Ready { ours: true, .. }, None) => "Ready (the brain Freefall started)".into(),
         (Brain::Ready { url, ours: false }, None) => format!("Ready (a brain at {url} Freefall did not start)"),
     }
+}
+
+/// The one-line status at the top of the window and in the tray tooltip:
+/// [`readiness`], with a persistent warning while safety confirmations are
+/// off. The warning stays for as long as the setting is off; nothing flips
+/// the saved setting back on silently.
+pub fn headline(brain: &Brain, running: Option<Mode>, confirmations: bool) -> String {
+    let state = readiness(brain, running);
+    if confirmations {
+        format!("Freefall: {state}")
+    } else {
+        format!("Freefall: {state} - {CONFIRMATIONS_OFF}")
+    }
+}
+
+/// The warning under the Settings checkbox: None while safety confirmations
+/// are on, the persistent warning while they are off.
+pub fn confirmations_warning(confirmations: bool) -> Option<&'static str> {
+    (!confirmations).then_some(
+        "Safety confirmations are OFF: the brain skips asking before send, delete, pay and credentials. \
+         Quitting an app or closing a window or tab still asks.",
+    )
 }
 
 /// What a run shares and with whom, as the CLI's disclosure says it.
@@ -84,6 +110,38 @@ mod tests {
             ours: false,
         };
         assert!(readiness(&other, None).contains("9000"));
+    }
+
+    #[test]
+    fn the_status_warns_persistently_while_confirmations_are_off() {
+        let ours = Brain::Ready {
+            url: "ws://127.0.0.1:8765/v1/session".into(),
+            ours: true,
+        };
+        // On: the plain status, no warning.
+        assert_eq!(
+            headline(&ours, None, true),
+            "Freefall: Ready (the brain Freefall started)"
+        );
+        assert!(!headline(&ours, None, true).contains(CONFIRMATIONS_OFF));
+        // Off: the same status with the warning, in every state.
+        assert_eq!(
+            headline(&ours, None, false),
+            "Freefall: Ready (the brain Freefall started) - Safety confirmations are OFF"
+        );
+        for line in [
+            headline(&ours, Some(Mode::Guide), false),
+            headline(&Brain::Starting, None, false),
+            headline(&Brain::Off("nothing listens".into()), None, false),
+        ] {
+            assert!(
+                line.starts_with("Freefall: ") && line.contains(CONFIRMATIONS_OFF),
+                "{line}"
+            );
+        }
+        assert_eq!(confirmations_warning(true), None);
+        let warning = confirmations_warning(false).expect("a warning while off");
+        assert!(warning.starts_with("Safety confirmations are OFF"), "{warning}");
     }
 
     #[test]

@@ -85,15 +85,22 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   (No is the default button) and the brain's countdown (`countdown_s`, 60 s
   from the brain). Only Yes approves: No, Esc, closing the dialog, Stop in the
   window or tray, or no answer before the countdown runs out all answer no.
-  The task waits while the dialog is open and the app keeps running, so Stop
-  and Quit stay reachable. Without a dialog window (or if the task ends
-  first) the answer is no at once. With **Safety confirmations** off in
-  Settings, the app sends `confirmations: false` in `session.create` only to
-  the brain it started (the one that proved the owner token): the brain then
-  skips the other confirmations, while quitting an app or closing a window or
-  tab still asks through the same dialog. A brain the app did not start keeps
-  its own setting (confirmations stay on). The dialog's logic is
-  `src/confirm.rs`; the window is in `src/ui.rs`.
+  Yes cannot be approved by a quick stray keypress: it is disabled for the
+  first 0.5 s after the dialog appears and again near the deadline, and the
+  dialog's countdown runs from when the task began waiting (the worker shares
+  its deadline with the dialog), so Yes is never offered after the worker has
+  answered no. The task waits while the dialog is open and the app keeps
+  running, so Stop and Quit stay reachable. Without a dialog window (or if the
+  task ends first) the answer is no at once. With **Safety confirmations** off
+  in Settings, the app sends `confirmations: false` in `session.create` only
+  to the brain it started (the one that proved the owner token): the brain
+  then skips the other confirmations, while quitting an app or closing a
+  window or tab still asks through the same dialog. A brain the app did not
+  start keeps its own setting (confirmations stay on). While the setting is
+  off, the status line, the tray tooltip and the Settings window persistently
+  say **Safety confirmations are OFF**; the saved setting is kept as you set
+  it and never flipped back silently. The dialog's logic is `src/confirm.rs`;
+  the window is in `src/ui.rs`.
 - Background mode acts on one app, so it needs Private mode (Settings).
 
 ## Keys and settings
@@ -115,11 +122,19 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   part of a key.
 - A key reaches the brain only as an environment variable of the brain
   process the app starts. It is never put in the app's own environment, a
-  file or a log line (the app's secret type prints `<redacted>`). A brain the
-  app did not start does not get the app's keys.
+  file or a log line (the app's secret type prints `<redacted>`). Child
+  processes the brain runs inherit its environment, so they inherit those
+  keys too. A brain the app did not start does not get the app's keys.
 - **Launch at login** writes one value, `Freefall`, under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`:
   `"<path>\freefall-windows-app.exe" --tray`. Turning it off deletes it.
+  The MSI's uninstall removes the uninstalling user's value too: on a real
+  uninstall (not the old product's removal during an upgrade) a deferred
+  action impersonating that user runs `reg.exe delete ... /v Freefall /f` on
+  the `Run` key, deleting just that value and never the shared key. The app's
+  saved setting is not touched. The per-machine MSI cannot reach other users'
+  hives: anyone else who enabled launch at login on the same computer must
+  turn it off in the app or delete their own `HKCU` value.
 
 ## Push to talk
 
@@ -150,6 +165,10 @@ thread and in the selected mode:
 - Pressing while a task is running starts nothing and says so in the reply
   area. A transcript only ever becomes the task's text; it never answers a
   consent question and never selects a mode.
+- A hold is capped at 120 s, the most the brain transcribes from one spoken
+  request: at the cap the app stops the microphone, sends the audio so far
+  with `input.audio.end` (never past the brain's limit, which would make the
+  brain drop the whole recording) and logs that the limit was reached.
 
 Speech-to-text must be named for the brain the app starts: the app runs the
 bundled brain with `serve --only-named-hosted`, so hosted speech-to-text is
@@ -227,7 +246,9 @@ weaken Guide's refusal of acting commands).
   quits. If `Overlay::new()` fails (no window, no GDI+) the reason is logged,
   the app keeps running without drawings and advertises no `draw`.
 - **The window:** a topmost, layered, click-through, no-activate tool window
-  over the virtual screen, per-monitor DPI aware, never taking focus or input
+  over the virtual screen in physical pixels (the app sets per-monitor DPI
+  awareness v2 first thing at entry, before any window exists, and the CLI
+  does the same in `win::init`), never taking focus or input
   (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
   WS_EX_TOPMOST`, `SW_SHOWNOACTIVATE`, `HTTRANSPARENT`, `MA_NOACTIVATE`). It
   draws with GDI+ into a 32-bit premultiplied ARGB DIB section and presents

@@ -65,6 +65,32 @@
       <ComponentRef Id="StartMenuEntry" />
     </Feature>
 
+    <!-- Launch at login: the desktop app writes one value for the user who
+         enabled it, HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall
+         (the app with the tray flag), when "Launch Freefall at login" is
+         turned on (clients/windows-app/src/login.rs). The
+         per-machine install never writes it and has no declarative way to
+         delete a single value on uninstall (Windows Installer's Registry table
+         only removes a whole key on uninstall, and the Run key is shared with
+         every other app). So on a real uninstall (not the old product's removal
+         during a major upgrade, which keeps the still-valid value), a deferred
+         action impersonating the uninstalling user runs reg.exe to delete just
+         that value. Return="ignore": the value is usually absent. The
+         per-machine package cannot reach other users' hives: anyone else who
+         enabled launch at login on this computer must turn it off in the app
+         or delete their own value. -->
+    <CustomAction Id="RemoveLoginRunValue"
+                  Directory="TARGETDIR"
+                  ExeCommand='"[System64Folder]reg.exe" delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Freefall /f'
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveLoginRunValue"
+              Before="RemoveFiles"
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
     <!-- License, progress and a last page. The last page names the folder,
          set at run time so [INSTALLFOLDER] is the real one. -->
     <ui:WixUI Id="WixUI_Minimal" />

@@ -93,7 +93,6 @@ mod imp {
         PointF, SmoothingModeAntiAlias, UnitPixel,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW,
         HTTRANSPARENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -146,12 +145,12 @@ mod imp {
         /// physical pixels. Fails with a reason when Windows or GDI+ cannot
         /// provide it; the caller keeps running without an overlay.
         pub fn new() -> Result<Overlay, String> {
-            // Per-monitor DPI aware, so physical pixels are not virtualized.
-            // Best effort: this fails harmlessly if the app already set it.
-            // SAFETY: a process-wide setting with no pointer arguments.
-            unsafe {
-                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            }
+            // DPI awareness is process-wide and set once at the app's entry
+            // (`ui::run`, before any window exists; the CLI sets the same in
+            // `freefall_windows::win::init`). It is too late to set it here:
+            // the main window already exists by now. With it set, the
+            // virtual-screen metrics below and the screen coordinates ink is
+            // drawn at are both physical pixels (no DPI virtualization).
             // SAFETY: every handle created here is released on the error
             // paths and by `Drop for Overlay` on success.
             unsafe {
@@ -840,6 +839,8 @@ mod imp {
         #[test]
         #[ignore = "creates a real layered window for a moment; run with --ignored on a desktop"]
         fn smoke_overlay_shows_and_hides() {
+            // As the app does before creating any window (ui::run).
+            freefall_windows::win::dpi_aware();
             let mut overlay = Overlay::new().unwrap();
             assert!(!overlay.is_visible());
             let hwnd = HWND(overlay.hwnd() as *mut c_void);
@@ -893,6 +894,7 @@ mod imp {
         #[test]
         #[ignore = "creates a real layered window for a moment; run with --ignored on a desktop"]
         fn smoke_overlay_ttl_expires_on_its_own() {
+            freefall_windows::win::dpi_aware();
             let mut overlay = Overlay::new().unwrap();
             let map = Mapping {
                 region: [8.0, 8.0, 64.0, 64.0],

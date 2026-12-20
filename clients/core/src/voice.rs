@@ -16,6 +16,10 @@ pub const CHUNK_SAMPLES: usize = 720;
 pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
 /// Bytes of audio per millisecond at [`RATE`], mono PCM16.
 pub const BYTES_PER_MS: usize = RATE as usize * 2 / 1000;
+/// The most audio the brain transcribes from one spoken request, in seconds
+/// (the brain's own `MAX_TALK_S`). Longer audio is refused or cut off here
+/// before it is sent, so the brain never drops the whole recording.
+pub const MAX_TALK_S: u32 = 120;
 
 /// `WAVE_FORMAT_PCM`, `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
 pub const FORMAT_PCM: u16 = 1;
@@ -327,6 +331,17 @@ pub fn parse_wav(bytes: &[u8]) -> Result<Wav<'_>, String> {
     }
     if data.is_empty() {
         return Err("WAV file holds no audio".into());
+    }
+    // The brain transcribes at most MAX_TALK_S of one recording and drops
+    // all of it when more arrives: refuse a longer file before anything is
+    // asked or sent. Compare in whole frames (no rounding, no overflow).
+    let max_bytes = u64::from(block) * u64::from(rate) * u64::from(MAX_TALK_S);
+    if data.len() as u64 > max_bytes {
+        let seconds = data.len() as f64 / (f64::from(block) * f64::from(rate));
+        return Err(format!(
+            "WAV file is {seconds:.1} s long, longer than the {MAX_TALK_S} s limit of one spoken request: \
+             trim it to {MAX_TALK_S} s or less"
+        ));
     }
     Ok(Wav { rate, channels, data })
 }
@@ -655,5 +670,21 @@ mod tests {
         let mut no_data = wav_bytes(8_000, 1, &[1]);
         no_data[36..40].copy_from_slice(b"junk");
         assert!(err(&no_data).contains("no data chunk"));
+
+        // Over the brain's 120 s limit is refused with the limit and the
+        // file's length (1 Hz mono PCM16: one frame is one second).
+        let long = wav_bytes(1, 1, &vec![0i16; MAX_TALK_S as usize + 1]);
+        let e = err(&long);
+        assert!(
+            e.contains("121.0 s") && e.contains("longer than the 120 s limit"),
+            "{e}"
+        );
+        // Exactly the limit is accepted.
+        let at_limit = wav_bytes(1, 1, &vec![0i16; MAX_TALK_S as usize]);
+        assert!(parse_wav(&at_limit).is_ok(), "{:?}", parse_wav(&at_limit));
+        // Stereo is measured in frames too: 120 s at 1 Hz is 120 frames (480 bytes).
+        assert!(parse_wav(&wav_bytes(1, 2, &vec![0i16; 2 * MAX_TALK_S as usize])).is_ok());
+        let stereo_long = wav_bytes(1, 2, &vec![0i16; 2 * (MAX_TALK_S as usize + 1)]);
+        assert!(err(&stereo_long).contains("longer than the 120 s limit"));
     }
 }

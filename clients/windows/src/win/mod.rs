@@ -16,13 +16,25 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 
 use crate::winlist;
 
+/// Per-monitor DPI awareness (v2): every monitor, window and UIA coordinate
+/// is a physical pixel, never virtualized. Process-wide, so it must run
+/// before the first window is created: the desktop app calls it first thing
+/// in `ui::run`, the CLI in [`init`], and a second call is harmless (it
+/// fails once the process has an awareness set, for example by a manifest).
+pub fn dpi_aware() {
+    // SAFETY: a process-wide setting with no pointer arguments.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Once per process, on the thread that runs the session: per-monitor DPI
 /// awareness (every coordinate is a physical pixel) and a COM apartment.
 pub fn init() -> Result<(), String> {
-    // SAFETY: process-wide settings, called before any window or COM object.
+    dpi_aware();
+    // SAFETY: COM for this thread only; paired with CoUninitialize on the
+    // CLI's own microphone thread and left for the process's lifetime here.
     unsafe {
-        // Fails when already set (by a manifest): fine either way.
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         if hr.is_err() {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
@@ -53,4 +65,26 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};
+
+    #[test]
+    fn dpi_aware_sets_per_monitor_v2_before_any_window() {
+        // Process-wide; harmless in the test process (no window is created
+        // here). If another test already set an awareness this call fails
+        // harmlessly and the assertion says whether it was v2.
+        dpi_aware();
+        // SAFETY: queries the calling thread's awareness context only.
+        unsafe {
+            let current = GetThreadDpiAwarenessContext();
+            assert!(
+                AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool(),
+                "the process is not per-monitor DPI aware (v2)"
+            );
+        }
+    }
 }

@@ -16,8 +16,9 @@
     Python);
   - bin\ is on the machine PATH, and freefall-brain.cmd, freefall-windows.exe
     and freefall-windows-app.exe found by name there are the installed ones;
-  - removing it takes away the entry, the Start menu entry, the folder and the
-    PATH entry.
+  - removing it takes away the entry, the Start menu entry, the folder, the
+    PATH entry, and the launch-at-login value the desktop app writes for this
+    user (HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall).
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
@@ -126,10 +127,25 @@ foreach ($Exe in @("bin\freefall-windows.exe", "bin\freefall-windows-app.exe")) 
   if ($LASTEXITCODE -ne 0) { throw "the installed $Exe needs a Visual C++ runtime DLL (see above)" }
 }
 
+# Launch at login: the desktop app writes HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall
+# when the user turns it on. The per-machine MSI removes the uninstalling
+# user's value on uninstall (a deferred action impersonating that user), so
+# set one as the app would and check that uninstall takes only it away.
+$RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
+$RunValue = "`"$(Join-Path $InstallDir 'bin\freefall-windows-app.exe')`" --tray"
+New-ItemProperty -LiteralPath $RunKey -Name "Freefall" -Value $RunValue -PropertyType String -Force | Out-Null
+Write-Host "launch at login: set HKCU\...\Run\Freefall for the uninstall check"
+
 Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
 if (Get-AppsEntry) { throw "Apps and features still lists Freefall after uninstall" }
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
+$RunAfter = Get-ItemProperty -LiteralPath $RunKey -ErrorAction SilentlyContinue
+if ($RunAfter -and $RunAfter.PSObject.Properties["Freefall"]) {
+  throw "the launch-at-login value HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall is still there after uninstall"
+}
+Write-Host "launch at login: HKCU Run\Freefall removed by uninstall"
 Write-Host "install check: PASS"

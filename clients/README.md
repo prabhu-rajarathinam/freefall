@@ -49,8 +49,12 @@ from a 16-bit PCM WAV file, mono or more channels, any sample rate
 (`--voice-file WAV`). Use one of them. Speech goes to the brain as 24 kHz
 PCM16 in 30 ms chunks, then `input.audio.end`; the brain transcribes it with
 its speech-to-text and the run prints `heard: <transcript>`. The microphone
-opens only after the recipients yes and closes at Enter. `--fake` never opens
-the microphone or asks; `--fake --voice-file` sends the file.
+opens only after the recipients yes and closes at Enter. One spoken request
+is capped at 120 s (the brain's limit): `--voice` (and the desktop app's push
+to talk) stops recording there, sends the audio so far and `input.audio.end`,
+and a `--voice-file` WAV longer than 120 s is refused before anything is
+asked or sent. `--fake` never opens the microphone or asks; `--fake
+--voice-file` sends the file.
 
 ## Windows and macOS features
 
@@ -62,13 +66,21 @@ pending. Windows is a preview; report differences on your setup.
 | App that starts its own brain | Ships | Desktop tray app `freefall-windows-app.exe`, the Start menu entry "Freefall" |
 | Typed tasks | Ships | Desktop app; `freefall-windows --text`; `freefall.cmd` (dry-run) |
 | Modes: dry-run, guide, background, drive | Ships | `freefall-windows --mode`; Drive asks you to type `drive` first, on every run |
-| Voice input (push to talk) | Ships | Desktop app push-to-talk button and hold-to-talk hotkey (no speech-to-text named by default: set `FREEFALL_STT` or `stt` for the brain it starts); `freefall-windows --voice` (microphone) or `--voice-file` |
-| Confirm dialog for risky actions | Ships | Desktop app `freefall-windows-app`: the brain's summary, Yes/No (No default) and its countdown; No, Esc, close, Stop or running out answer no; quit and close shortcuts always ask; Settings > Safety confirmations off sends `confirmations: false` only to the brain the app started. The CLI still denies every confirmation |
-| Overlay companion (on-screen pointer and drawings) | Ships in Guide mode for ink, partly | Desktop app (`freefall-windows-app`): click-through topmost overlay, advertises `draw`, draws `ink.draw` events and draw lines `box`, `highlight`, `circle`, `arrow`, `line`, `stroke`, `pen`, `marker`, `point` (including `point #N`), `clear` with `color=`, `width=`, `keep`, `@id`; clears on task end, Stop, mode change and window close. Limits: no text/labels/cards/answer cards/steps/ellipse/erase, no `#N` drawings that follow elements (except `point #N`), no companion pointer, no click-to-dismiss, no `draw.event`/`draw.visible`. Headless CLI accepts draw lines as no-ops and does not advertise `draw`; Linux has no overlay yet |
+| Voice input (push to talk) | Ships, needs speech-to-text configured | Desktop app push-to-talk button and hold-to-talk hotkey, or `freefall-windows --voice` (microphone) / `--voice-file` WAV. It does not work out of the box: the brain the app starts runs with `serve --only-named-hosted`, so its default hosted speech-to-text (OpenAI) is off unless you name one: set Speech-to-text in Settings (`FREEFALL_STT`, for example `openai:gpt-4o-mini-transcribe`, with that company's API key saved in the app) or `stt` in the brain's config, or configure a local model for the brain. Without a named speech-to-text the brain refuses the audio |
+| Confirm dialog for risky actions | Ships | Desktop app `freefall-windows-app`: the brain's summary, Yes/No (No default) and its countdown; Yes is disabled for the first 0.5 s after the dialog appears and near the deadline, and the countdown runs from when the task started waiting, so a stray keypress or late click cannot approve; No, Esc, close, Stop or running out answer no; quit and close shortcuts always ask; Settings > Safety confirmations off sends `confirmations: false` only to the brain the app started, and the status line, tray tooltip and Settings persistently show "Safety confirmations are OFF". The CLI still denies every confirmation |
+| Overlay companion (on-screen pointer and drawings) | Ships: ink only, partly | Desktop app (`freefall-windows-app`): a click-through, topmost overlay that advertises `draw` and draws what the brain sends as `ink.draw` events and draw lines `box`, `highlight`, `circle`, `arrow`, `line`, `stroke`, `pen`, `marker`, `point` (including `point #N`), `clear`, with `color=`, `width=`, `keep`, `@id`. Not Guide mode only: it draws in any mode when the brain sends drawing lines or `ink.draw` (chiefly Guide mode; Guide starts a task with an empty click-through overlay, other modes show it when a drawing arrives) and never posts input or weakens Guide's refusal of acting commands. Cleared on task end, Stop, Esc, mode change, window close and quit; at most 24 marks, 6 s default lifetime (0.8 s fade) unless `ttl_ms` or `keep`. Limits: no companion pointer, no text/labels/cards/answer cards/numbered steps, no ellipse, no erase, no `#N` drawings that follow elements (except the `point #N` marker ring), no click-to-dismiss or per-drawing menu, no `draw.event` feedback and no `draw.visible`. Headless CLI accepts draw lines as no-ops and does not advertise `draw`; Linux has no overlay yet |
 | Spoken replies | Ships in the desktop app | Settings > Speak replies (off by default): Windows built-in voices (`System.Speech`), `say:` replies only, streamed and shown as each reply arrives (results and log lines follow); Stop or the push-to-talk button/hotkey silences it |
 | Live mode | Pending | |
 | Local speech models (picker in the app) | Pending | |
 | Signed app | Pending | The MSI and both programs are not code-signed yet; the bundled Python is |
+
+API keys saved in the Windows app stay in Windows Credential Manager and are
+passed only as environment variables to the brain process the app starts
+(never in the app's own environment, a file or a log line). Child processes
+that brain runs inherit its environment, so they inherit those keys too.
+That is also why the app opts the brain into hosted services only when you
+name them (above): a key in the environment alone never sends anything to its
+company.
 
 ## Linux client
 

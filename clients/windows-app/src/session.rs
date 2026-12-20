@@ -46,9 +46,13 @@ pub enum Event {
     /// The brain asks the user to confirm an action. The window shows it and
     /// answers through `reply`: true approves, false denies. No answer before
     /// the countdown, a closed dialog or a dropped `reply` all deny.
+    /// `since` is when the worker's countdown wait began: the dialog measures
+    /// its countdown and its Yes button from this instant, not from when the
+    /// dialog appeared, so Yes is never offered after the worker answered no.
     Confirm {
         request: ConfirmRequest,
         reply: Sender<bool>,
+        since: Instant,
     },
     /// A drawing change for the overlay (parsed ink with its frame mapping,
     /// or clear when the task ends, is stopped, or the brain clears). Only
@@ -372,9 +376,13 @@ fn run(
             return false;
         }
         let (tx, rx) = mpsc::channel();
+        // The worker's clock starts before the event is sent, so the dialog's
+        // deadline (since + wait) is never later than this recv_timeout's.
+        let since = Instant::now();
         confirm_send(Event::Confirm {
             request: r.clone(),
             reply: tx,
+            since,
         });
         rx.recv_timeout(wait).unwrap_or(false)
     });
@@ -384,22 +392,29 @@ fn run(
         let send = send.clone();
         Box::new(move |update: DrawUpdate| send(Event::Draw(update))) as freefall_client_core::session::DrawSink
     });
+    // Release to send: the window signals it on release, and Stop signals it
+    // too so the worker never waits forever. The wait runs in the runner's
+    // Enter thread, which holds this clone of the release.
+    let enter_release = release.clone();
     let hooks = RunHooks {
         target,
         user_events: stoppable(monitor, stop, send.clone()),
         consent: Some(gate),
         owner_token: req.owner_token.clone(),
         mic: mic.map(|make| make()).or_else(default_mic),
-        // Release to send: the window signals it on release, and Stop
-        // signals it too so the worker never waits forever.
-        enter: Some(enter.unwrap_or_else(|| Box::new(move || release.wait()))),
+        enter: Some(enter.unwrap_or_else(|| Box::new(move || enter_release.wait()))),
         confirm: Some(ask_confirm),
         confirmations,
         draw,
     };
-    runner::run_with_output(freefall_windows::CLIENT_NAME, a, backends, hooks, |line| {
+    let result = runner::run_with_output(freefall_windows::CLIENT_NAME, a, backends, hooks, |line| {
         send(Event::Line(line))
-    })
+    });
+    // A run can end without a push-to-talk release (Esc twice, a brain error,
+    // a monitor that stops the session): signal the release so the Enter
+    // thread waiting on it exits instead of staying parked after every run.
+    release.signal();
+    result
 }
 
 /// The session's user monitor: the OS monitor, started on first use, plus
@@ -724,10 +739,15 @@ mod tests {
             let reply = loop {
                 match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
                     Event::Line(l) => lines.push(l),
-                    Event::Confirm { request, reply } => {
+                    Event::Confirm { request, reply, since } => {
                         assert_eq!(request.confirm_id, "k1");
                         assert_eq!(request.summary, "press return (send)");
                         assert_eq!(request.countdown_s, 5.0);
+                        let waited = since.elapsed();
+                        assert!(
+                            waited < Duration::from_secs(1),
+                            "the worker's wait began just now: {waited:?}"
+                        );
                         break reply;
                     }
                     e => panic!("ended before the confirmation: {e:?} {lines:?}"),
@@ -1020,6 +1040,58 @@ mod tests {
         release.signal();
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_run_that_ends_without_a_release_wakes_the_parked_enter_waiter() {
+        use freefall_client_core::runner::LISTENING;
+        // The Enter thread waits on the task's Release, as the app's default
+        // Enter hook does. The session stops on its own (the monitor cannot
+        // start, like Esc twice) without Running::stop or a release coming,
+        // so the worker's end-of-run signal is the only thing that can wake
+        // the parked Enter thread.
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::DryRun, "voice-enter-parked");
+        let consent = req.consent_file.clone().unwrap();
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (mic_log, enter_log) = (log.clone(), log.clone());
+        let (release_tx, release_rx) = channel::<Release>();
+        let prepare: Prepare = Box::new(move |a: &Args| {
+            let mut prepared = fake_prepared(a);
+            prepared.mic = Some(mic_factory(vec![vec![1u8; 2000]], mic_log.clone()));
+            // Prepared on the worker: waits until the test hands over the
+            // Running's own Release (the one the worker signals on exit).
+            let release = release_rx.recv().map_err(|_| "no release handed over".to_string())?;
+            prepared.enter = Some(Box::new(move || {
+                release.wait()?;
+                enter_log.lock().unwrap().push("enter-done");
+                Ok(())
+            }));
+            prepared.monitor = Some(Box::new(|| Err("no hooks".into())));
+            Ok(prepared)
+        });
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(req, prepare, ask, tx, Arc::new(|| {})).unwrap();
+        release_tx.send(running.release.clone()).unwrap();
+        let (lines, result) = finish(&rx);
+        assert_eq!(result, Ok(()), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| *l == LISTENING).count(), 1, "{lines:?}");
+        assert_eq!(*log.lock().unwrap(), ["open", "close"], "the microphone closed");
+        // The Enter thread was still parked when the run ended: the worker
+        // signals the release after the run, so the thread exits.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !log.lock().unwrap().contains(&"enter-done") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            log.lock().unwrap().contains(&"enter-done"),
+            "the parked Enter waiter never woke: {:?}",
+            log.lock().unwrap()
+        );
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = brain.join();
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
     }
 
     #[test]

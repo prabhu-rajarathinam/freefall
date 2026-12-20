@@ -169,16 +169,28 @@ fn record(tx: &Sender<Vec<u8>>, ready: &Sender<Result<(), String>>, stop: &Atomi
             .map_err(|e| device_error("cannot start the recording device", e))?;
         let _ = ready.send(Ok(()));
         let mut result = Ok(());
+        let mut listening = true;
         while !stop.load(Ordering::SeqCst) {
-            if let Err(e) = read_packets(&capture, &format, &mut stream, tx) {
-                result = Err(e);
-                break;
+            match read_packets(&capture, &format, &mut stream, tx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // The receiver is gone (the run dropped the recording):
+                    // nobody will ever read another chunk, so end capture
+                    // here instead of polling a dead channel until stop.
+                    listening = false;
+                    break;
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
             std::thread::sleep(POLL);
         }
-        // What the device still holds, then the end of the stream.
-        if result.is_ok() {
-            result = read_packets(&capture, &format, &mut stream, tx);
+        // What the device still holds, then the end of the stream. Only while
+        // the receiver is still there: a closed one ends capture at once.
+        if result.is_ok() && listening {
+            result = read_packets(&capture, &format, &mut stream, tx).map(|_| ());
         }
         let _ = client.Stop();
         for chunk in stream.finish() {
@@ -188,7 +200,20 @@ fn record(tx: &Sender<Vec<u8>>, ready: &Sender<Result<(), String>>, stop: &Atomi
     }
 }
 
-/// Every packet the device has ready, as 24 kHz chunks on `tx`.
+/// Sends `chunks` on `tx`, in order. Returns false as soon as the receiver is
+/// gone (the run stopped listening or dropped the recording), so capture can
+/// end and let go of the microphone instead of polling forever.
+fn send_chunks(tx: &Sender<Vec<u8>>, chunks: impl IntoIterator<Item = Vec<u8>>) -> bool {
+    for chunk in chunks {
+        if tx.send(chunk).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every packet the device has ready, as 24 kHz chunks on `tx`. `Ok(true)`:
+/// captured, keep going. `Ok(false)`: the receiver is gone, end capture.
 ///
 /// # Safety
 /// `capture` belongs to a started client on this thread's apartment.
@@ -197,13 +222,13 @@ unsafe fn read_packets(
     f: &MixFormat,
     stream: &mut voice::Stream,
     tx: &Sender<Vec<u8>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lost = |e| device_error("recording stopped", e);
     loop {
         // SAFETY: per the contract.
         let frames = unsafe { capture.GetNextPacketSize() }.map_err(lost)?;
         if frames == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let mut data = std::ptr::null_mut();
         let mut n = 0u32;
@@ -220,10 +245,31 @@ unsafe fn read_packets(
         };
         // SAFETY: releases the n frames GetBuffer handed out, before any error returns.
         unsafe { capture.ReleaseBuffer(n) }.map_err(lost)?;
-        for chunk in stream.push(&mono?) {
-            if tx.send(chunk).is_err() {
-                return Ok(()); // the run stopped listening
-            }
+        if !send_chunks(tx, stream.push(&mono?)) {
+            return Ok(false); // the run stopped listening
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_receiver_ends_delivery_and_capture() {
+        let (tx, rx) = channel();
+        assert!(send_chunks(&tx, [vec![1u8; 4], vec![2u8; 4]]));
+        assert_eq!(rx.try_iter().count(), 2);
+
+        // The receiver is gone (the Recording was dropped): the first send
+        // fails, the rest are not tried, and capture is told to end.
+        drop(rx);
+        let tried = std::cell::Cell::new(0);
+        let chunks = (0..3).map(|i| {
+            tried.set(tried.get() + 1);
+            vec![i as u8; 4]
+        });
+        assert!(!send_chunks(&tx, chunks), "a closed receiver ends capture");
+        assert_eq!(tried.get(), 1, "the loop stops at the first refused chunk");
     }
 }

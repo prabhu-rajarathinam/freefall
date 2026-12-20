@@ -73,6 +73,30 @@ def good() -> dict:
                 "Type": "51",
                 "Source": "WIXUI_EXITDIALOGOPTIONALTEXT",
                 "Target": "Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall.",
+            },
+            {
+                "Action": "RemoveLoginRunValue",
+                "Type": str(34 | 0x400 | 0x40),
+                "Source": "TARGETDIR",
+                "Target": '"[System64Folder]reg.exe" delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" '
+                "/v Freefall /f",
+            },
+        ],
+        "InstallExecuteSequence": [
+            {
+                "Action": "RemoveLoginRunValue",
+                "Condition": 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE',
+                "Sequence": "1500",
+            }
+        ],
+        "Registry": [
+            {
+                "Registry": "StartMenuEntry",
+                "Root": "1",
+                "Key": r"Software\Freefall",
+                "Name": "StartMenuEntry",
+                "Value": "#1",
+                "Component_": "cLaunch",
             }
         ],
         "Property": [{"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"}],
@@ -136,6 +160,67 @@ def test_each_missing_piece_fails(change, needle):
     change(t)
     found = check_msi.problems(t)
     assert any(needle in p for p in found), found
+
+
+def test_the_launch_at_login_run_value_is_removed_on_uninstall_only():
+    """The app writes HKCU\\...\\Run\\Freefall; the per-machine MSI removes just
+    that value on a real uninstall with a deferred, impersonated reg.exe
+    action, and never the whole shared Run key."""
+
+    def run_value(t):
+        return next(c for c in t["CustomAction"] if c["Action"] == "RemoveLoginRunValue")
+
+    assert check_msi.problems(good()) == []
+    t = copy.deepcopy(good())
+    t["CustomAction"] = [c for c in t["CustomAction"] if c["Action"] != "RemoveLoginRunValue"]
+    assert any(
+        "no uninstall cleanup" in p and r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall" in p
+        for p in check_msi.problems(t)
+    )
+    for change in (
+        lambda t: run_value(t).update(Type=str(34)),  # immediate, not deferred
+        lambda t: run_value(t).update(Type=str(34 | 0x400 | 0x800)),  # no impersonation: SYSTEM's HKCU
+        lambda t: run_value(t).update(Type=str(34 | 0x40)),  # ignore bit but not in-script
+        lambda t: run_value(t).update(
+            Target='reg.exe delete "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v Freefall /f'
+        ),
+        lambda t: run_value(t).update(
+            Target='"[System64Folder]reg.exe" delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" '
+            "/v Other /f"
+        ),
+        lambda t: run_value(t).update(
+            Target='"[System64Folder]reg.exe" add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" '
+            "/v Freefall /d x"
+        ),
+        lambda t: run_value(t).update(Source="INSTALLFOLDER"),
+    ):
+        t = copy.deepcopy(good())
+        change(t)
+        assert any("no uninstall cleanup" in p for p in check_msi.problems(t)), check_msi.problems(t)
+    # Real uninstalls only: not the old product's removal during a major upgrade.
+    for condition in ('REMOVE="ALL"', "NOT UPGRADINGPRODUCTCODE"):
+        t = copy.deepcopy(good())
+        t["InstallExecuteSequence"][0]["Condition"] = condition
+        found = check_msi.problems(t)
+        assert any("not limited to real uninstalls" in p for p in found), found
+    t = copy.deepcopy(good())
+    t["InstallExecuteSequence"] = []
+    assert any("not limited to real uninstalls" in p for p in check_msi.problems(t))
+    # A declarative removal of the whole shared Run key on uninstall is refused.
+    for name in ("-", "*"):
+        t = copy.deepcopy(good())
+        t["Registry"].append(
+            {
+                "Registry": "RemoveRun",
+                "Root": "1",
+                "Key": r"Software\Microsoft\Windows\CurrentVersion\Run",
+                "Name": name,
+                "Value": "",
+                "Component_": "cLaunch",
+            }
+        )
+        found = check_msi.problems(t)
+        assert any("whole shared Run key" in p for p in found), found
 
 
 def test_a_shortcut_to_the_file_key_and_a_dot_folder_pass():

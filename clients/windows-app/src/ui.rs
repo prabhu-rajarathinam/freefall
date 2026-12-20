@@ -107,6 +107,7 @@ const ID_HOTKEY: i32 = 213;
 const ID_BRAIN_URL: i32 = 214;
 const ID_BRAIN_PYTHON: i32 = 215;
 const ID_SPEAK: i32 = 219;
+const ID_CONFIRM_WARN: i32 = 220;
 const ID_SAVE: i32 = 216;
 const ID_SETTINGS_NOTE: i32 = 218;
 
@@ -166,31 +167,29 @@ struct App {
     overlay_noted: bool,
 }
 
-/// A brain confirmation waiting for the user: its dialog window, when its
-/// countdown started and where the answer goes (true approves).
+/// A brain confirmation waiting for the user: its dialog window, its
+/// countdown window (the worker's wait start, the dialog's appearance, the
+/// brain's countdown) and where the answer goes (true approves).
 struct OpenConfirm {
     hwnd: HWND,
-    started: Instant,
-    countdown_s: f64,
+    window: confirm::Window,
     reply: Sender<bool>,
 }
 
 impl App {
-    /// Show the brain's confirmation on the window thread. Without a dialog
-    /// window, or while another one is open, the answer is no at once.
-    fn open_confirm(&mut self, request: ConfirmRequest, reply: Sender<bool>) {
+    /// Show the brain's confirmation on the window thread. `since` is when
+    /// the worker's countdown wait began; the dialog counts down and enables
+    /// Yes on that clock. Without a dialog window, or while another one is
+    /// open, the answer is no at once.
+    fn open_confirm(&mut self, request: ConfirmRequest, reply: Sender<bool>, since: Instant) {
         if self.confirm.is_some() {
             let _ = reply.send(false);
             return;
         }
-        match create_confirm_dialog(&request.summary, request.countdown_s) {
-            Some(hwnd) => {
-                self.confirm = Some(OpenConfirm {
-                    hwnd,
-                    started: Instant::now(),
-                    countdown_s: request.countdown_s,
-                    reply,
-                });
+        match create_confirm_dialog(&request.summary, request.countdown_s, since) {
+            Some((hwnd, window)) => {
+                self.confirm = Some(OpenConfirm { hwnd, window, reply });
+                self.tick_confirm();
             }
             None => {
                 let _ = reply.send(false);
@@ -214,20 +213,20 @@ impl App {
         self.answer_confirm(false);
     }
 
-    /// Update the countdown line; when time is up, disable Yes and say no.
+    /// Update the countdown line and the Yes button: Yes stays disabled for
+    /// the first moments after the dialog appears and near/at the deadline;
+    /// when the worker's wait is over, say no and close.
     fn tick_confirm(&mut self) {
-        let Some((hwnd, countdown_s, elapsed)) = self
-            .confirm
-            .as_ref()
-            .map(|o| (o.hwnd, o.countdown_s, o.started.elapsed()))
-        else {
+        let Some((hwnd, window)) = self.confirm.as_ref().map(|o| (o.hwnd, o.window)) else {
             return;
         };
-        let text = confirm::countdown_text(countdown_s, elapsed);
-        set_text(hwnd, ID_CONFIRM_COUNTDOWN, &text);
-        if confirm::remaining_s(countdown_s, elapsed).is_none() {
+        let now = Instant::now();
+        set_text(hwnd, ID_CONFIRM_COUNTDOWN, &window.countdown_text(now));
+        if window.expired(now) {
             enable(hwnd, IDYES.0, false);
             self.deny_confirm();
+        } else {
+            enable(hwnd, IDYES.0, window.yes_enabled(now));
         }
     }
 
@@ -416,6 +415,12 @@ pub fn fatal(e: &str) {
 }
 
 pub fn run(options: Options) -> Result<(), String> {
+    // Per-monitor DPI awareness (v2) first, before this process creates any
+    // window (the main window, the tray icon, the overlay) or reads screen
+    // metrics: monitor bounds, window placement and overlay ink coordinates
+    // are then physical pixels everywhere, never DPI-virtualized. The CLI
+    // sets the same once in `freefall_windows::win::init`.
+    freefall_windows::win::dpi_aware();
     // One app per user session: a second start shows the first one's window.
     // SAFETY: a named mutex held until the process exits; FindWindowW and
     // PostMessageW only look up and wake our own class.
@@ -714,8 +719,10 @@ fn reply(app: &App, text: &str) {
 fn refresh(app: &mut App) {
     let hwnd = app.hwnd;
     let running = app.running.as_ref().map(|r| r.mode);
-    let state = status::readiness(&app.brain_status, running);
-    set_text(hwnd, ID_STATUS, &format!("Freefall: {state}"));
+    // The status line and the tray tooltip carry a persistent warning while
+    // safety confirmations are off (the setting itself stays as the user set it).
+    let headline = status::headline(&app.brain_status, running, app.settings.confirmations);
+    set_text(hwnd, ID_STATUS, &headline);
     let url = app
         .brain
         .as_ref()
@@ -735,7 +742,7 @@ fn refresh(app: &mut App) {
     enable(hwnd, ID_SEND, running.is_none());
     enable(hwnd, ID_STOP, running.is_some());
     set_text(hwnd, ID_PTT, &voice::label(&app.ptt.state, &app.settings.hotkey));
-    tray(hwnd, NIM_MODIFY, &format!("Freefall: {state}"));
+    tray(hwnd, NIM_MODIFY, &headline);
 }
 
 fn register_hotkey(app: &mut App) {
@@ -954,7 +961,7 @@ fn on_worker(app: &mut App) {
                 }
                 log(app, &line);
             }
-            Event::Confirm { request, reply } => app.open_confirm(request, reply),
+            Event::Confirm { request, reply, since } => app.open_confirm(request, reply, since),
             Event::Draw(update) => app.on_draw(update),
             Event::Finished { mode: m, result } => {
                 // A dialog still open when the task is over (the worker's own
@@ -1441,7 +1448,10 @@ fn open_settings() {
         ID_CONFIRM,
         [12, y, 460, 22],
     );
-    y += 26;
+    y += 24;
+    // Persistent warning while the checkbox is off (and stays off as saved).
+    control(hwnd, label, "", 0, ID_CONFIRM_WARN, [12, y, 460, 32]);
+    y += 34;
     control(
         hwnd,
         button,
@@ -1515,6 +1525,7 @@ fn fill_settings(app: &App, hwnd: HWND) {
     }
     set_text(hwnd, ID_STT, &s.stt);
     set_checked(hwnd, ID_CONFIRM, s.confirmations);
+    confirm_warning(hwnd, s.confirmations);
     set_checked(hwnd, ID_LOGIN, s.launch_at_login);
     set_checked(hwnd, ID_SPEAK, s.speak_replies);
     set_checked(hwnd, ID_FULL, s.private_app.is_none());
@@ -1524,6 +1535,16 @@ fn fill_settings(app: &App, hwnd: HWND) {
     set_text(hwnd, ID_BRAIN_URL, &s.brain_url);
     set_text(hwnd, ID_BRAIN_PYTHON, &s.brain_python);
     key_status(hwnd);
+}
+
+/// The Settings window's warning under "Safety confirmations": shown while
+/// the checkbox (and so the saved setting) is off, empty while on.
+fn confirm_warning(hwnd: HWND, confirmations: bool) {
+    set_text(
+        hwnd,
+        ID_CONFIRM_WARN,
+        status::confirmations_warning(confirmations).unwrap_or(""),
+    );
 }
 
 /// Which keys are kept: names only, never a value.
@@ -1645,12 +1666,13 @@ fn save_settings(hwnd: HWND) {
         let confirm = if s.confirmations {
             ""
         } else {
-            " Quitting an app or closing a window still asks."
+            " Safety confirmations are OFF: the brain skips its confirmations; quitting an app or closing a window still asks."
         };
         note(&format!("Saved.{confirm}"));
     } else {
         note(&problems.join(" "));
     }
+    confirm_warning(hwnd, s.confirmations);
 }
 
 extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1663,6 +1685,7 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 (ID_SAVE, _) | (1, _) => save_settings(hwnd),
                 (ID_KEY_SAVE, BN_CLICKED) => save_key(hwnd, false),
                 (ID_KEY_REMOVE, BN_CLICKED) => save_key(hwnd, true),
+                (ID_CONFIRM, BN_CLICKED) => confirm_warning(hwnd, checked(hwnd, ID_CONFIRM)),
                 (id, _) if id == IDCANCEL.0 => close_settings(hwnd),
                 _ => {}
             }
@@ -1798,10 +1821,15 @@ extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 /// The brain's confirmation dialog on the window thread: the brain's
 /// summary, Yes and No buttons (No is the default button) and a countdown
-/// line. Closing it or Esc is No; the timer says No when the countdown runs
-/// out. It is a topmost window the app's message loop keeps pumping, so Stop
-/// in the window or tray still reaches the task (see [`App::deny_confirm`]).
-fn create_confirm_dialog(summary: &str, countdown_s: f64) -> Option<HWND> {
+/// line. Closing it or Esc is No; the timer says No when the worker's
+/// countdown runs out. Yes starts disabled: it is enabled only after
+/// [`confirm::ARM_DELAY`] since the dialog appeared and disabled again near
+/// the worker's deadline ([`confirm::EXPIRY_GUARD`]), so a stray keypress or
+/// a late click cannot approve, and the countdown runs from the worker's wait
+/// start (`since`) rather than from when the dialog appeared. It is a
+/// topmost window the app's message loop keeps pumping, so Stop in the
+/// window or tray still reaches the task (see [`App::deny_confirm`]).
+fn create_confirm_dialog(summary: &str, countdown_s: f64, since: Instant) -> Option<(HWND, confirm::Window)> {
     register_class(CONFIRM_CLASS, Some(confirm_proc)).ok()?;
     // SAFETY: a top-level window of our own class on the window thread.
     let hwnd = unsafe {
@@ -1823,15 +1851,7 @@ fn create_confirm_dialog(summary: &str, countdown_s: f64) -> Option<HWND> {
     .ok()?;
     let label = format!("The brain wants to:\n\n{}", summary.trim());
     control(hwnd, w!("STATIC"), &label, 0, ID_CONFIRM_SUMMARY, [14, 12, 480, 100]);
-    let countdown = confirm::countdown_text(countdown_s, Duration::ZERO);
-    control(
-        hwnd,
-        w!("STATIC"),
-        &countdown,
-        0,
-        ID_CONFIRM_COUNTDOWN,
-        [14, 118, 480, 22],
-    );
+    control(hwnd, w!("STATIC"), "", 0, ID_CONFIRM_COUNTDOWN, [14, 118, 480, 22]);
     control(
         hwnd,
         w!("BUTTON"),
@@ -1848,6 +1868,9 @@ fn create_confirm_dialog(summary: &str, countdown_s: f64) -> Option<HWND> {
         IDNO.0,
         [396, 160, 100, 30],
     );
+    // Yes stays disabled until the arming delay after the dialog appeared:
+    // the 100 ms timer enables it (and disables it near expiry).
+    enable(hwnd, IDYES.0, false);
     show(hwnd);
     if let Some(no) = item(hwnd, IDNO.0) {
         // SAFETY: our own control.
@@ -1855,25 +1878,32 @@ fn create_confirm_dialog(summary: &str, countdown_s: f64) -> Option<HWND> {
             let _ = SetFocus(Some(no));
         }
     }
+    let window = confirm::Window::new(countdown_s, since, Instant::now());
+    set_text(hwnd, ID_CONFIRM_COUNTDOWN, &window.countdown_text(Instant::now()));
     // SAFETY: a timer on our own dialog window.
     unsafe {
         SetTimer(Some(hwnd), TIMER_CONFIRM, 100, None);
     }
-    Some(hwnd)
+    Some((hwnd, window))
 }
 
 /// The answer from the dialog window: only Yes approves; No, Cancel, Esc and
-/// closing the window are No. A window not tracked any more is just closed.
+/// closing the window are No. Yes counts only while [`confirm::Window::yes_enabled`]
+/// allows it (armed, and before the worker's deadline); a Yes that is too
+/// early or too late is ignored. A window not tracked any more is just closed.
 fn answer_confirm_window(hwnd: HWND, approved: bool) {
     with_app(|app| {
-        if app.confirm.as_ref().is_some_and(|c| c.hwnd == hwnd) {
-            app.answer_confirm(approved);
-        } else {
+        let Some(open) = app.confirm.as_ref().filter(|c| c.hwnd == hwnd) else {
             // SAFETY: our own dialog window.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
+            return;
+        };
+        if approved && !open.window.yes_enabled(Instant::now()) {
+            return;
         }
+        app.answer_confirm(approved);
     });
 }
 
