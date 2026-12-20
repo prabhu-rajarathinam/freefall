@@ -140,6 +140,13 @@ fn record(tx: &Sender<Vec<u8>>, ready: &Sender<Result<(), String>>, stop: &Atomi
     unsafe {
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| device_error("audio devices", e))?;
+        // Microphone only: the default *capture* endpoint (`eCapture`), opened
+        // in WASAPI shared mode with no loopback flag. Freefall never opens a
+        // render endpoint for capture and never uses AUDCLNT_STREAMFLAGS_LOOPBACK
+        // (or Stereo Mix), so speaker/system output is not recorded directly.
+        // Sound played through speakers can still reach the microphone
+        // acoustically: there is no echo cancellation. Use headphones or say
+        // "listening only" in Live (transcribe only, no acting).
         let device = devices.GetDefaultAudioEndpoint(eCapture, eConsole).map_err(|e| {
             device_error(
                 "no recording device (connect or turn on a microphone in Windows sound settings)",

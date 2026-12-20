@@ -66,6 +66,47 @@ pub fn spec(setting: &str, allow_fake: bool) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+/// A spoken command that switches Live's "listening only" mode on or off.
+/// The brain enforces the mode; the app mirrors it for the HUD from the
+/// user's final transcript (`LiveTranscript`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenOnlyCommand {
+    On,
+    Off,
+}
+
+/// Normalise a transcript the way the brain does for these commands: lower
+/// case, punctuation becomes a space, whitespace collapsed and trimmed.
+fn normalise_command(text: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in text.to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(ch);
+        } else {
+            space = true;
+        }
+    }
+    out
+}
+
+/// The "listening only" command in a whole utterance, case- and
+/// punctuation-insensitive: the on phrases "listening only", "listen only",
+/// "listening mode", "just listen"; the off phrases "stop listening only",
+/// "listening off", "normal mode", "you can act again". Whole utterances
+/// only, like the brain's stop words.
+pub fn listen_only_command(text: &str) -> Option<ListenOnlyCommand> {
+    match normalise_command(text).as_str() {
+        "listening only" | "listen only" | "listening mode" | "just listen" => Some(ListenOnlyCommand::On),
+        "stop listening only" | "listening off" | "normal mode" | "you can act again" => Some(ListenOnlyCommand::Off),
+        _ => None,
+    }
+}
+
 /// The key a Live spec needs: `GEMINI_API_KEY` for Gemini Live, `OPENAI_API_KEY`
 /// for OpenAI Realtime, none for the offline fake.
 pub fn key_name(spec: &str) -> Option<&'static str> {
@@ -181,6 +222,41 @@ mod tests {
             preflight("qwen:x", "", false, false, |_| false).is_err(),
             "still not offered by the app"
         );
+    }
+
+    #[test]
+    fn listening_only_commands_match_case_and_punctuation_insensitively() {
+        for on in [
+            "listening only",
+            "Listening only.",
+            "  LISTEN ONLY! ",
+            "listening mode",
+            "Just listen.",
+            "listening   only",
+        ] {
+            assert_eq!(listen_only_command(on), Some(ListenOnlyCommand::On), "{on:?}");
+        }
+        for off in [
+            "stop listening only",
+            "Stop listening only!",
+            "listening off",
+            "normal mode.",
+            "You can act again.",
+        ] {
+            assert_eq!(listen_only_command(off), Some(ListenOnlyCommand::Off), "{off:?}");
+        }
+        for other in [
+            "",
+            "listen",
+            "listening",
+            "only listen",
+            "listening only on youtube",
+            "don't stop listening only",
+            "normal mode off",
+            "stop",
+        ] {
+            assert_eq!(listen_only_command(other), None, "{other:?}");
+        }
     }
 
     #[test]

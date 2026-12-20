@@ -147,6 +147,11 @@ pub struct Request {
     pub speak: bool,
     /// Live mode's stop and mute switches; the window keeps a clone.
     pub live: LiveControls,
+    /// Live mode: a flag the window's HUD shares with the Live speaker. The
+    /// Windows speaker keeps it true while non-silent agent voice is queued
+    /// or playing and false when it runs dry, is cleared or stops. None:
+    /// nothing to track (plain tasks, tests, non-Windows).
+    pub live_voice: Option<Arc<AtomicBool>>,
 }
 
 /// `confirmations` for session.create: false only when the user turned
@@ -405,17 +410,20 @@ fn default_mic() -> Option<MicStart> {
 /// The platform's speaker for Live mode's agent voice (asked for with
 /// `--speak`): WASAPI shared-mode playback to the default render device.
 #[cfg(windows)]
-fn default_voice() -> Option<VoiceStart> {
-    Some(Box::new(|| {
-        Ok(Box::new(freefall_windows::win::audio_out::Speaker::start()?)
-            as Box<dyn freefall_client_core::session::VoiceSink>)
+fn default_voice(playing: Option<Arc<AtomicBool>>) -> Option<VoiceStart> {
+    Some(Box::new(move || {
+        let speaker = match playing {
+            Some(flag) => freefall_windows::win::audio_out::Speaker::start_tracked(flag)?,
+            None => freefall_windows::win::audio_out::Speaker::start()?,
+        };
+        Ok(Box::new(speaker) as Box<dyn freefall_client_core::session::VoiceSink>)
     }))
 }
 
 /// Other OSes have no speaker backend: the brain's `VoiceOut` frames are
 /// dropped (transcripts still arrive).
 #[cfg(not(windows))]
-fn default_voice() -> Option<VoiceStart> {
+fn default_voice(_playing: Option<Arc<AtomicBool>>) -> Option<VoiceStart> {
     None
 }
 
@@ -492,7 +500,11 @@ fn run(
     let (voice_mic, live, on_live) = if is_live {
         let live = LiveRunHooks {
             mic: device,
-            voice: if req.speak { voice.or_else(default_voice) } else { None },
+            voice: if req.speak {
+                voice.or_else(|| default_voice(req.live_voice.clone()))
+            } else {
+                None
+            },
             controls: req.live.clone(),
         };
         let send_live = send.clone();
@@ -596,6 +608,7 @@ mod tests {
             live_provider: None,
             speak: false,
             live: LiveControls::new(),
+            live_voice: None,
         }
     }
 

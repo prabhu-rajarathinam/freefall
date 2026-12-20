@@ -257,6 +257,14 @@ impl Speaker {
         self.shared.lock().speaking
     }
 
+    /// Whether a reply is queued to be spoken or is being spoken right now.
+    /// Used by the HUD, which polls it while speech is active because the
+    /// worker ends asynchronously without an event of its own.
+    pub fn active(&self) -> bool {
+        let st = self.shared.lock();
+        st.speaking || st.pending.is_some()
+    }
+
     /// Why speech cannot be used, if it cannot (no voice on this system, or
     /// the first failure). The app logs this once and keeps running.
     pub fn unavailable(&self) -> Option<String> {

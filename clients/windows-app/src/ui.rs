@@ -13,12 +13,13 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::consent;
-use freefall_client_core::live::LiveUi;
-use freefall_client_core::protocol::{ConfirmRequest, Mode};
+use freefall_client_core::live::{LivePhase, LiveUi, LiveUpdate};
+use freefall_client_core::protocol::{ConfirmRequest, LiveSpeaker, Mode};
 use freefall_client_core::runner;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
@@ -52,6 +53,7 @@ use windows::core::{PCWSTR, w};
 use crate::brain::Brain;
 use crate::confirm;
 use crate::credentials::{self, CredentialManager, Store};
+use crate::hud::{Hud, HudModel, HudState};
 use crate::icon;
 use crate::mode::{self, Ask, MODES, Source};
 use crate::overlay::{DrawUpdate, Drawing, Ink, Overlay};
@@ -156,6 +158,10 @@ const ID_SETUP_SETTINGS: i32 = 507;
 const TIMER_PTT: usize = 1;
 const TIMER_BRAIN: usize = 2;
 const TIMER_CONFIRM: usize = 3;
+const TIMER_HUD_POLL: usize = 4;
+/// How often the window thread refreshes the HUD while a speaker (Windows
+/// voice or Live agent voice) can finish on its own without an event.
+const HUD_POLL_MS: u32 = 100;
 const HOTKEY_ID: i32 = 1;
 const VK_LBUTTON: u32 = 0x01;
 // Edit- and combo-box messages (Win32_UI_Controls is not needed for numbers).
@@ -216,6 +222,24 @@ struct App {
     /// Whether the mode list's Drive entry carries the remembered-opt-in
     /// hint (`hint_for(Drive, true)`); updated when Setup or Settings change it.
     combo_drive_allowed: bool,
+    /// The status HUD window (created hidden on this thread; None when
+    /// Windows or GDI+ could not create it: the app keeps running without it).
+    hud: Option<Hud>,
+    /// The inputs the HUD state machine derives its state from.
+    hud_model: HudModel,
+    /// Whether a HUD error was already written to the log.
+    hud_noted: bool,
+    /// Whether the HUD poll timer is running on the main window.
+    hud_poll: bool,
+    /// Set by Stop until the run finishes or a new one starts: keeps the HUD
+    /// hidden at once even while the worker is still winding down.
+    stopping: bool,
+    /// Live's "listening only" mode as last reported by the user's final
+    /// transcript; the brain enforces it, the HUD reflects it.
+    listening_only: bool,
+    /// Shared with the Live speaker (`audio_out::Speaker::start_tracked`):
+    /// true while non-silent agent voice is queued or playing.
+    live_voice_playing: Arc<AtomicBool>,
 }
 
 /// What the speech-model worker reports to the window thread.
@@ -518,6 +542,12 @@ pub fn run(options: Options) -> Result<(), String> {
         Ok(o) => (Some(o), None),
         Err(e) => (None, Some(e)),
     };
+    // The status HUD is created hidden on the UI thread too; if it cannot be
+    // created the app keeps running without it.
+    let (hud, hud_error) = match Hud::new() {
+        Ok(h) => (Some(h), None),
+        Err(e) => (None, Some(e)),
+    };
     APP.with(|cell| {
         *cell.borrow_mut() = Some(App {
             hwnd,
@@ -549,10 +579,20 @@ pub fn run(options: Options) -> Result<(), String> {
             stt_rx,
             live: LiveUi::new(),
             combo_drive_allowed: false,
+            hud,
+            hud_model: HudModel::new(),
+            hud_noted: false,
+            hud_poll: false,
+            stopping: false,
+            listening_only: false,
+            live_voice_playing: Arc::new(AtomicBool::new(false)),
         })
     });
     if let Some(e) = overlay_error {
         with_app(|app| log(app, &format!("overlay: {e} (drawings are off)")));
+    }
+    if let Some(e) = hud_error {
+        with_app(|app| log(app, &format!("hud: {e} (the status HUD is off)")));
     }
     // SAFETY: registered once; the tray re-adds its icon when Explorer restarts.
     TASKBAR_CREATED.with(|c| c.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }));
@@ -791,6 +831,10 @@ fn show(hwnd: HWND) {
             let _ = SetFocus(Some(task));
         }
     }
+    // The HUD is shown only while the task window is shown.
+    if with_app(|a| a.hwnd == hwnd).unwrap_or(false) {
+        with_app(sync_hud);
+    }
 }
 
 fn toggle(hwnd: HWND) {
@@ -799,6 +843,7 @@ fn toggle(hwnd: HWND) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        with_app(sync_hud);
     } else {
         show(hwnd);
     }
@@ -924,6 +969,79 @@ fn refresh(app: &mut App) {
     set_text(hwnd, ID_LIVE_TEXT, &app.live.body());
     set_text(hwnd, ID_PTT, &voice::label(&app.ptt.state, &app.settings.hotkey));
     tray(hwnd, NIM_MODIFY, &headline);
+    sync_hud(app);
+}
+
+/// Bring the HUD in line with the app's real state. Called from `refresh`
+/// (every UI-visible transition) and from the 100 ms HUD poll timer while a
+/// speaker can end asynchronously. The HUD is hidden while the task window is
+/// hidden (closed to the tray), after Stop, and whenever nothing is active.
+fn sync_hud(app: &mut App) {
+    if !app.live.is_on() {
+        app.listening_only = false;
+    }
+    // SAFETY: query on the app's own window.
+    let window_shown = unsafe { IsWindowVisible(app.hwnd).as_bool() };
+    let live_phase = app.live.phase();
+    let live_on = app.live.is_on();
+    let live_active = live_on && matches!(live_phase, LivePhase::Live | LivePhase::Muted) && !app.stopping;
+    let live_running = app.running.as_ref().is_some_and(Running::is_live);
+    let task_running = !app.stopping
+        && if live_running {
+            live_on && live_phase == LivePhase::Connecting
+        } else {
+            app.running.is_some()
+        };
+    let ptt_listening = !app.stopping && matches!(app.ptt.state, voice::State::Listening);
+    let live_speaking = live_active
+        && (app.live_voice_playing.load(Ordering::SeqCst) || app.live.speaking() == Some(LiveSpeaker::Agent));
+    let speaking = !app.stopping && app.speech.active();
+    app.hud_model = HudModel {
+        task_running,
+        ptt_listening,
+        live_active,
+        live_muted: app.live.muted(),
+        live_speaking,
+        speaking,
+        listening_only: app.listening_only,
+    };
+    let state = if window_shown {
+        app.hud_model.state()
+    } else {
+        HudState::Hidden
+    };
+    let mut error = None;
+    if let Some(h) = app.hud.as_mut() {
+        h.set(state);
+        error = h.last_error().map(str::to_string);
+    }
+    if let Some(e) = error
+        && !app.hud_noted
+    {
+        app.hud_noted = true;
+        log(app, &format!("hud: {e}"));
+    }
+    // Poll while a speaker can finish without an event: the Windows voice
+    // worker ends on its own, and the Live speaker's flag changes on its
+    // playback thread. Stop polling as soon as neither needs it.
+    let need_poll = !app.stopping && (app.live.is_on() || app.speech.active());
+    match (need_poll, app.hud_poll) {
+        (true, false) => {
+            // SAFETY: a timer on our own window.
+            unsafe {
+                SetTimer(Some(app.hwnd), TIMER_HUD_POLL, HUD_POLL_MS, None);
+            }
+            app.hud_poll = true;
+        }
+        (false, true) => {
+            // SAFETY: our own timer.
+            unsafe {
+                let _ = KillTimer(Some(app.hwnd), TIMER_HUD_POLL);
+            }
+            app.hud_poll = false;
+        }
+        _ => {}
+    }
 }
 
 fn register_hotkey(app: &mut App) {
@@ -1051,6 +1169,7 @@ fn request(app: &App, kind: session::RequestKind, text: String) -> session::Requ
         live_provider: None,
         speak: false,
         live: freefall_client_core::live::LiveControls::new(),
+        live_voice: None,
     }
 }
 
@@ -1077,6 +1196,7 @@ fn live_request(app: &App, provider: String) -> session::Request {
         live_provider: Some(provider),
         speak: app.settings.speak_replies,
         live: freefall_client_core::live::LiveControls::new(),
+        live_voice: Some(Arc::clone(&app.live_voice_playing)),
     }
 }
 
@@ -1133,6 +1253,7 @@ fn send_task(app: &mut App) {
         reply(app, &why);
         return;
     }
+    app.stopping = false;
     let req = request(app, session::RequestKind::Text, text.clone());
     match start_session(app, req) {
         Ok(r) => {
@@ -1186,11 +1307,35 @@ fn on_worker(app: &mut App) {
             }
             Event::Confirm { request, reply, since } => app.open_confirm(request, reply, since),
             Event::Draw(update) => app.on_draw(update),
-            Event::Live(update) => app.live.apply(&update),
+            Event::Live(update) => {
+                // The app only mirrors the brain's "listening only" mode for
+                // the HUD, from the user's final transcript; the brain
+                // enforces it (no tools, no voice, transcripts keep flowing).
+                if let LiveUpdate::Transcript(t) = &update
+                    && t.role == LiveSpeaker::User
+                    && t.is_final == Some(true)
+                    && let Some(cmd) = crate::live::listen_only_command(&t.text)
+                {
+                    let on = cmd == crate::live::ListenOnlyCommand::On;
+                    if app.listening_only != on {
+                        app.listening_only = on;
+                        log(
+                            app,
+                            if on {
+                                "live: listening only on (transcribing only; say \"stop listening only\" to resume)"
+                            } else {
+                                "live: listening only off"
+                            },
+                        );
+                    }
+                }
+                app.live.apply(&update);
+            }
             Event::Finished { mode: m, result } => {
                 // A dialog still open when the task is over (the worker's own
                 // countdown ran out, or Stop) says no and closes.
                 app.deny_confirm();
+                app.stopping = false;
                 let was_live = app.running.as_ref().is_some_and(Running::is_live);
                 app.running = None;
                 // Drive falls back to Dry-run after a run unless the opt-in was
@@ -1297,6 +1442,9 @@ fn start_live(app: &mut App) {
             return;
         }
     };
+    app.stopping = false;
+    app.listening_only = false;
+    app.live_voice_playing.store(false, Ordering::SeqCst);
     let req = live_request(app, spec.clone());
     // A spoken reply in progress gives way to Live.
     app.speech.stop();
@@ -1437,6 +1585,7 @@ fn stop(app: &mut App) {
             let _ = KillTimer(Some(app.hwnd), TIMER_PTT);
         }
     }
+    app.stopping = true;
     app.ptt.cancel();
     app.speech.stop();
     // Stop (window or tray) ends Live too: the speaker is flushed at once,
@@ -1464,6 +1613,7 @@ fn ptt_press(app: &mut App, release: u32) {
         refresh(app);
         return;
     }
+    app.stopping = false;
     let req = request(app, session::RequestKind::Voice, String::new());
     app.ptt.press();
     match start_session(app, req) {
@@ -1683,6 +1833,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 TIMER_BRAIN => {
                     with_app(watch_brain);
                 }
+                TIMER_HUD_POLL => {
+                    with_app(sync_hud);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1711,6 +1864,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
+                    with_app(sync_hud);
                 }
                 (ID_STOP, BN_CLICKED) => {
                     with_app(stop);
@@ -1744,6 +1898,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            with_app(sync_hud);
             LRESULT(0)
         }
         _ => {

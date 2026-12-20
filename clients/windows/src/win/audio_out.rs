@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::playback::Playback;
 use freefall_client_core::session::VoiceSink;
@@ -51,6 +51,11 @@ struct Inbox {
 struct Shared {
     inbox: Mutex<Inbox>,
     stop: AtomicBool,
+    /// True while non-silent agent voice is queued or just handed to the
+    /// device (the HUD's "Speaking…" signal). Set by `write`, cleared when
+    /// the queue runs dry and the device buffer has had time to play, or on
+    /// a flush/stop.
+    playing: Arc<AtomicBool>,
     /// Why playback stopped on its own (device removed, device error).
     error: Mutex<Option<String>>,
 }
@@ -82,12 +87,27 @@ impl Speaker {
     /// once the device is running, or with a clear error (no device, access
     /// denied, a format it cannot play) and no thread left behind.
     pub fn start() -> Result<Speaker, String> {
+        Speaker::start_inner(None)
+    }
+
+    /// Like [`Speaker::start`], and keeps `playing` updated: true while
+    /// non-silent agent voice is queued, playing or in the device buffer,
+    /// false when it runs dry or is cleared. The app shares this flag with
+    /// the HUD.
+    pub fn start_tracked(playing: Arc<AtomicBool>) -> Result<Speaker, String> {
+        Speaker::start_inner(Some(playing))
+    }
+
+    fn start_inner(track: Option<Arc<AtomicBool>>) -> Result<Speaker, String> {
+        let playing = track.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        playing.store(false, Ordering::SeqCst);
         let shared = Arc::new(Shared {
             inbox: Mutex::new(Inbox {
                 bytes: VecDeque::new(),
                 flush: 0,
             }),
             stop: AtomicBool::new(false),
+            playing,
             error: Mutex::new(None),
         });
         let (ready_tx, ready_rx) = channel();
@@ -124,6 +144,9 @@ impl Speaker {
             return Err("speaker: stopped".into());
         }
         let mut inbox = self.shared.lock();
+        if pcm.iter().any(|&b| b != 0) {
+            self.shared.playing.store(true, Ordering::SeqCst);
+        }
         inbox.bytes.extend(pcm);
         if inbox.bytes.len() > MAX_INBOX_BYTES {
             let mut excess = inbox.bytes.len() - MAX_INBOX_BYTES;
@@ -142,6 +165,7 @@ impl Speaker {
         let mut inbox = self.shared.lock();
         inbox.bytes.clear();
         inbox.flush = inbox.flush.wrapping_add(1);
+        self.shared.playing.store(false, Ordering::SeqCst);
     }
 
     /// Why playback ended on its own, if it did.
@@ -156,6 +180,7 @@ impl Speaker {
 
     fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.playing.store(false, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -255,6 +280,9 @@ fn play(shared: &Shared, ready: &Sender<Result<(), String>>) -> Result<(), Strin
         let mut seen_flush = 0u64;
         let mut out: Vec<u8> = Vec::new();
         let mut result = Ok(());
+        // Keep `playing` true through the 100 ms device buffer after the
+        // queue runs dry, so the HUD does not flicker between VoiceOut chunks.
+        let mut tail_until: Option<Instant> = None;
         while !shared.stop.load(Ordering::SeqCst) {
             // Take what the session thread queued since the last pass.
             let (bytes, flush) = {
@@ -266,6 +294,8 @@ fn play(shared: &Shared, ready: &Sender<Result<(), String>>) -> Result<(), Strin
             if flush != seen_flush {
                 playback.clear();
                 seen_flush = flush;
+                tail_until = None;
+                shared.playing.store(false, Ordering::SeqCst);
                 // Drop what the device still holds too (barge-in: the
                 // interrupted reply must stop now, not in 100 ms).
                 let _ = client.Stop();
@@ -315,8 +345,19 @@ fn play(shared: &Shared, ready: &Sender<Result<(), String>>) -> Result<(), Strin
                 result = Err(device_error("playback stopped", e));
                 break;
             }
+            // Report whether agent voice is still queued/playing.
+            let queued = playback.queued();
+            let inbox_more = !shared.lock().bytes.is_empty();
+            let now = Instant::now();
+            if queued > 0 || inbox_more {
+                shared.playing.store(true, Ordering::SeqCst);
+                tail_until = Some(now + Duration::from_millis(100));
+            } else if tail_until.is_none_or(|t| now >= t) {
+                shared.playing.store(false, Ordering::SeqCst);
+            }
             std::thread::sleep(POLL);
         }
+        shared.playing.store(false, Ordering::SeqCst);
         // Stop the device and flush what it still holds, so nothing plays on
         // after the speaker is dropped.
         let _ = client.Stop();

@@ -140,3 +140,35 @@ def is_stop(text: str) -> bool:
     # "stop, stop" / "arrête arrête"
     parts = s.split()
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+
+
+# Live "listening only" commands: whole utterances only, case- and
+# punctuation-insensitive. The app mirrors these exact phrases for its HUD
+# (`clients/windows-app/src/live.rs`).
+_LISTEN_ONLY_ON = {"listening only", "listen only", "listening mode", "just listen"}
+_LISTEN_ONLY_OFF = {"stop listening only", "listening off", "normal mode", "you can act again"}
+
+
+def _plain(text: str) -> str:
+    """Lower case, only letters and digits, single spaces."""
+    out: list[str] = []
+    space = False
+    for ch in (text or "").lower():
+        if ch.isalnum():
+            if space and out:
+                out.append(" ")
+            space = False
+            out.append(ch)
+        else:
+            space = True
+    return "".join(out)
+
+
+def listen_only_command(text: str) -> str | None:
+    """'on' for a "listening only" command, 'off' to leave it, else None."""
+    s = _plain(clean_transcript(text))
+    if s in _LISTEN_ONLY_ON:
+        return "on"
+    if s in _LISTEN_ONLY_OFF:
+        return "off"
+    return None

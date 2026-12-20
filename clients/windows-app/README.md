@@ -44,6 +44,9 @@ starting another.
   the push-to-talk button, the last reply or error, and the run's log
   (consent, results, `say:` replies, brain notes and errors). Closing the
   window hides it.
+- **Status HUD** (see **Status HUD** below): a small click-through pill at the
+  bottom-centre of the primary monitor showing Listening…, Proceeding…,
+  Speaking… or Listening only while the task window is open.
 - **Stop** (window or tray) is Esc twice: the session stops everything and
   lets go of anything it holds. Esc twice itself works as in the CLI (the
   low-level hooks start once you accepted the consent dialogs).
@@ -348,6 +351,58 @@ or fails, the log says why once and the app keeps running. The module is
 `src/speech.rs`; the Windows voice needs a desktop session with an audio
 output device.
 
+## Status HUD
+
+A small always-on-top, click-through, never-focus-stealing pill near the
+bottom-centre of the primary monitor (above the taskbar), shown while the
+task window is shown and Freefall is active. `src/hud.rs`; the state machine
+(`HudModel`, `HudState`) is pure and unit-tested on any OS, the window is
+Win32 and GDI+ only (no new crate).
+
+- **States** and their priority, highest first:
+  - **Speaking…** (violet pulse and rings): a Windows `say:` reply is queued
+    or being read aloud by the built-in voice (tracked by `Speaker::active`),
+    or the Live agent's voice is playing (the WASAPI Live speaker's
+    queued/playing non-silent `VoiceOut` flag, plus the 100 ms device buffer)
+    or the brain reports `live.activity` active for the agent.
+  - **Proceeding…** (amber bouncing dots): a typed or spoken task is running,
+    or Live is connecting.
+  - **Listening only** (green, slower bars): Live is in its "listening only"
+    mode (see **Live mode**), shown while Live is on.
+  - **Listening…** (blue bars): push to talk is recording (after the runner's
+    `Listening:` line), or Live is on with its microphone active and unmuted.
+  - **Hidden** (no window, timer stopped): nothing active, Live muted, the
+    task window is closed/hidden to the tray, Stop was pressed, the mode
+    changed away from Live, or the app quits.
+- **Animation:** a `WM_TIMER` on the HUD's own window (~80 ms, dispatched by
+  the app's message loop) advances bars, dots or rings only while the HUD is
+  visible; hiding stops the timer, dropping destroys the window and releases
+  its timer, DIB, DC and GDI+ token. The app's 100 ms HUD poll timer runs only
+  while Live is on or a spoken reply is active, to notice a speaker finishing
+  on its own; it stops when neither needs it.
+- **Never in the way:** the window has `WS_EX_LAYERED | WS_EX_TRANSPARENT |
+  WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`, is shown with
+  `SW_SHOWNOACTIVATE`, answers `WM_NCHITTEST` with `HTTRANSPARENT` and
+  `WM_MOUSEACTIVATE` with `MA_NOACTIVATE`, and has no taskbar entry. It paints
+  a rounded translucent dark pill with premultiplied ARGB in a DIB section and
+  presents it with `UpdateLayeredWindow` (the overlay's technique), scaled by
+  the system DPI.
+- **Wiring:** `ui.rs` updates it from real transitions: PTT press/listening
+  line/release/transcribing/heard, task start/finish, Live state
+  on/off/connecting/mute, `live.activity`, the Live speaker flag, Live voice
+  playback and `say:` speech start/stop, the user's final transcript for
+  "listening only", Stop, mode change, window close/hide and quit. If
+  `Hud::new()` fails the reason is logged once (`hud: ...`) and the app runs
+  without the HUD.
+- **Limits:** the brain reports no event for a Live tool call in progress, so
+  while Live is on and the agent is not speaking the HUD shows **Listening…**
+  (Proceeding… in Live covers connecting and typed/spoken tasks); agent
+  activity events map to **Speaking…** as the window's `Agent speaking...`
+  line does. Only a short ignored real-window smoke test
+  (`cargo test -p freefall-windows-app hud -- --ignored`) checks styles,
+  click-through, visibility and clean hiding; the animation itself is not
+  checked pixel-by-pixel on screen in CI.
+
 ## Live mode
 
 **Live** (off by default) is an always-on realtime session with one Live
@@ -362,6 +417,32 @@ below it are **Listening...** / **Agent speaking...** and the latest
 `You: ...` and `Agent: ...` lines from `live.transcript`. **Mute mic** pauses
 microphone audio while the session stays on (the agent's voice keeps
 playing); unmuting resumes it on the same audio sequence.
+
+- **Listening only.** Say **"listening only"** (also **"listen only"**,
+  **"listening mode"**, **"just listen"**; whole utterance, case and
+  punctuation ignored). The brain keeps the Live session and the user's
+  transcripts flowing but stops acting: the model's voice and reply
+  transcripts are suppressed, every tool call (including late full-duplex
+  ones) is refused with `refused: listening only; nothing runs until the user
+  says stop listening only`, pending tool calls and a delegated/running task
+  are cancelled, client audio is flushed (`live.activity` interrupted), and a
+  one-line agent transcript **"Listening only."** acknowledges it once. Say
+  **"stop listening only"** (also **"listening off"**, **"normal mode"**,
+  **"you can act again"**) to resume normal replies, voice and tools
+  (**"Acting again."**). Any other sentence, including an off phrase before
+  the mode is on, does nothing. The HUD shows **Listening only** (green) while
+  the mode is on; the app mirrors it from the user's final transcript and the
+  brain enforces it. The phrases are matched identically in
+  `src/freefall/audio/utterance.py` and `clients/windows-app/src/live.rs`.
+- **Microphone only (no speaker capture, no echo cancellation).** Freefall
+  records the default **microphone** only: WASAPI shared-mode capture on the
+  default capture endpoint (`eCapture, eConsole`), never a render endpoint and
+  never WASAPI loopback / Stereo Mix, so speaker or system output is not
+  recorded directly. Sound playing through speakers (a video, for example)
+  can still reach the microphone acoustically: there is no acoustic echo
+  cancellation, so Live may hear it through the mic. Use headphones when that
+  matters, or say **"listening only"**: Live then only listens and transcribes
+  and does not act.
 
 - **Provider and key.** Settings > **Live provider (optional)** takes
   `gemini-live:<model>` (for example `gemini-live:gemini-4-live`),
@@ -435,8 +516,11 @@ playing); unmuting resumes it on the same audio sequence.
   playback devices only (no pickers). The Live-to-speaker path is 16-bit PCM
   at 24 kHz from the brain; the device buffer is 100 ms. Qwen Omni is not
   offered. There is no Live session time limit in the app: it runs until
-  stopped or the brain ends it. No overlay "speaking/listening" companion
-  state beyond the window's Live line.
+  stopped or the brain ends it. The status HUD shows Listening…, Proceeding…,
+  Speaking… and Listening only (see **Status HUD**); Live tool calls in
+  progress have no separate brain event, so idle Live shows Listening… and
+  Live connecting shows Proceeding…. The microphone is the default capture
+  device only; there is no echo cancellation.
 
 ## Overlay / Guide drawing
 
@@ -548,3 +632,10 @@ highlight and warm glow on a midnight rounded square. It is generated by
   follow an element (except the `point #N` marker ring), a companion pointer,
   click-to-dismiss/menus, `draw.event` feedback and `draw.visible`; the Linux
   client has no overlay yet (it does not advertise `draw`).
+- HUD: only a brief ignored real-window smoke test (styles, click-through,
+  show/hide); the animation and its look on a real desktop are not verified
+  automatically, and there is no HUD on macOS or Linux yet. A Live tool call
+  in progress is not reported to the app, so the HUD does not show Proceeding…
+  for Live actions (only connecting and typed/spoken tasks). Microphone
+  capture has no acoustic echo cancellation: speaker audio can reach the mic
+  acoustically.

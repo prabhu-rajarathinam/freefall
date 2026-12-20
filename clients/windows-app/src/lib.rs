@@ -9,15 +9,17 @@
 //! [`mode`] (which modes, the Drive rule), [`hotkey`], [`settings`] (and key
 //! redaction), [`setup`] (the one-time setup), [`credentials`], [`login`],
 //! [`status`], [`voice`], [`speech`],
-//! [`stt`] (the local speech-model picker), [`icon`], [`brain`], [`session`]
-//! and the Guide ink model of [`overlay`]. The `ui` module is the Win32 window
-//! and is compiled on Windows only, as is the overlay window behind
-//! [`overlay::Overlay`].
+//! [`stt`] (the local speech-model picker), [`icon`], [`brain`], [`session`],
+//! the HUD state machine of [`hud`] and the Guide ink model of [`overlay`].
+//! The `ui` module is the Win32 window and is compiled on Windows only, as are
+//! the overlay window behind [`overlay::Overlay`] and the HUD window behind
+//! [`hud::Hud`].
 
 pub mod brain;
 pub mod confirm;
 pub mod credentials;
 pub mod hotkey;
+pub mod hud;
 pub mod icon;
 pub mod live;
 pub mod login;

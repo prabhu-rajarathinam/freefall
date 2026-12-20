@@ -26,7 +26,7 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import draw
-from ..audio.utterance import is_stop
+from ..audio.utterance import is_stop, listen_only_command
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
@@ -62,6 +62,9 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+LISTEN_ONLY_REFUSED = "refused: listening only; nothing runs until the user says stop listening only"
+LISTEN_ONLY_ACK = "Listening only."
+LISTEN_ONLY_OFF_ACK = "Acting again."
 
 TOOLS = [
     ToolSpec(
@@ -313,6 +316,10 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        # Set by "listening only" until "stop listening only" (or another off
+        # phrase): the session and transcripts keep flowing, but the agent's
+        # voice and every tool call (including late duplex ones) are refused.
+        self.listen_only = False
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -458,6 +465,10 @@ class LiveAgent:
                 if ev.call_id in self._answered:
                     await self._reply(ev, self._answered[ev.call_id])
                 return
+            if self.listen_only:
+                self.trace.append({"t": round(s.clock.now(), 3), "refused_listen_only": ev.name})
+                await self._reply(ev, {"ok": False, "error": LISTEN_ONLY_REFUSED})
+                return
             if self.heard_stop:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
@@ -489,15 +500,23 @@ class LiveAgent:
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
-                await self._spoken_stop()
+            if ev.final:
+                command = listen_only_command(ev.text)
+                if command == "on":
+                    if not self.listen_only:
+                        await self._enter_listen_only()
+                elif command == "off":
+                    if self.listen_only:
+                        await self._leave_listen_only()
+                elif self.duplex and not self.listen_only and is_stop(ev.text):
+                    await self._spoken_stop()
         elif ev.kind == "transcript_out":
-            if self.heard_stop:
+            if self.heard_stop or self.listen_only:
                 return
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
-            if self.speak and not self.heard_stop:
+            if self.speak and not self.heard_stop and not self.listen_only:
                 now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
@@ -517,6 +536,9 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
+            if self.listen_only:
+                self.agent_text = ""
+                return
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
@@ -555,6 +577,33 @@ class LiveAgent:
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
+
+    async def _enter_listen_only(self) -> None:
+        """The user said "listening only": keep the Live session and user
+        transcripts flowing, but stop the agent's voice and every tool call
+        (pending ones included) until an off phrase arrives. Acknowledged once
+        in the transcript."""
+        s = self.s
+        self.listen_only = True
+        self.playing_until = NOT_PLAYING
+        self.agent_text = ""
+        self.trace.append({"t": round(s.clock.now(), 3), "listen_only": True})
+        # Drop queued voice on the client (barge-in flush) and cancel pending
+        # tool calls, a delegated job and any running task, like a stop.
+        await s.emit("live.activity", who="agent", active=False, interrupted=True)
+        await s.stop(notify=False)
+        await s.emit("live.transcript", role="agent", text=LISTEN_ONLY_ACK, final=True)
+
+    async def _leave_listen_only(self) -> None:
+        """The user said an off phrase ("stop listening only"...): tools, voice
+        and normal replies resume."""
+        s = self.s
+        self.listen_only = False
+        self.heard_stop = False
+        self.playing_until = NOT_PLAYING
+        self.agent_text = ""
+        self.trace.append({"t": round(s.clock.now(), 3), "listen_only": False})
+        await s.emit("live.transcript", role="agent", text=LISTEN_ONLY_OFF_ACK, final=True)
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
@@ -669,6 +718,8 @@ class LiveAgent:
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
+        if getattr(self, "listen_only", False):
+            return {"ok": False, "error": LISTEN_ONLY_REFUSED}
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -711,6 +762,8 @@ class LiveAgent:
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
         draw limits, the client's checks. @"target" becomes its centre."""
+        if getattr(self, "listen_only", False):
+            return {"ok": False, "error": LISTEN_ONLY_REFUSED}
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
@@ -763,6 +816,8 @@ class LiveAgent:
         return {"ok": True}
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
+        if getattr(self, "listen_only", False):
+            return {"ok": False, "error": LISTEN_ONLY_REFUSED}
         s = self.s
         if op == "delegate":
             if not text.strip():
@@ -794,6 +849,8 @@ class LiveAgent:
         job = self.s.job
         if job is not None:
             await asyncio.gather(job, return_exceptions=True)
+        if self.listen_only:
+            return
         d = self.s.describe(self.s.tasks.get(task_id))
         note = (d.get("notes") or [""])[-1]
         await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
