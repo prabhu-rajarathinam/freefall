@@ -1,7 +1,7 @@
 """Check the built Windows MSI and its client before anyone installs them. Stdlib only.
 
     python3 scripts/ci/check_msi.py tables <Freefall-x.y.z-x64.msi>
-    python3 scripts/ci/check_msi.py imports <freefall-windows.exe>
+    python3 scripts/ci/check_msi.py imports <freefall-windows.exe | freefall-windows-app.exe>
 
 The v0.2.0 MSI installed no launcher (no freefall.cmd, no bin\\freefall-brain.cmd),
 no Start menu entry, and showed no setup pages: a progress bar that closed
@@ -11,16 +11,18 @@ clean Windows does not have.
 
 `tables` reads the MSI's own database, so it sees what the package ships, not
 what the sources say. It fails unless the package has:
-  - the launchers, the client, the brain's python.exe and LICENSE.txt, at
-    their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - the launchers, the client, the desktop app, the brain's python.exe and
+    LICENSE.txt, at their paths under the install folder;
+  - the Start menu entry "Freefall" opening the desktop app,
+    bin\\freefall-windows-app.exe (freefall.cmd stays for terminal use);
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
 On Windows it reads the MSI through msi.dll; elsewhere through msiinfo
 (msitools).
 
-`imports` reads the client's PE import tables and fails when it needs a
+`imports` reads a program's PE import tables (the client's or the desktop
+app's) and fails when it needs a
 Visual C++ runtime DLL (vcruntime, msvcp, ...), which only ships with
 Windows as a separately installed redistributable.
 """
@@ -41,9 +43,12 @@ REQUIRED_FILES = (
     "freefall-brain.cmd",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
+    "bin\\freefall-windows-app.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )
+# What the Start menu entry opens: the desktop app.
+START_TARGET = "bin\\freefall-windows-app.exe"
 # WixUI_Minimal: the license page first, then progress, then the last page.
 REQUIRED_DIALOGS = ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog")
 # The tables the check reads. Only these are read: others, such as WixUI's
@@ -200,8 +205,8 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        app = shipped.get(START_TARGET.lower())
+        targets = {f"[installfolder]{START_TARGET}".lower()} | ({f"[#{app}]".lower()} if app else set())
         entry = [
             s
             for s in tables["Shortcut"]
@@ -210,7 +215,7 @@ def problems(tables: dict[str, Table]) -> list[str]:
             and s.get("Target", "").lower() in targets
         ]
         if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            out.append(f"Shortcut table: no Start menu entry Freefall opening the desktop app, {START_TARGET}")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")

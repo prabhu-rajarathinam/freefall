@@ -54,13 +54,14 @@ def good() -> dict:
             f("fBinBrain", "cBinBrain", "ijkl.cmd|freefall-brain.cmd"),
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
             f("fPy", "cPy", "python.exe"),
+            f("fApp", "cExe", "qrst.exe|freefall-windows-app.exe"),
         ],
         "Shortcut": [
             {
                 "Shortcut": "FreefallStart",
                 "Directory_": "ProgramMenuFolder",
                 "Name": "Freefall",
-                "Target": "[INSTALLFOLDER]freefall.cmd",
+                "Target": "[INSTALLFOLDER]bin\\freefall-windows-app.exe",
             }
         ],
         "Environment": [{"Environment": "FreefallPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
@@ -79,9 +80,9 @@ def good() -> dict:
 
 
 def v020() -> dict:
-    """What the published v0.2.0 MSI holds: no launchers, Shortcut, Dialog or CustomAction table."""
+    """What the published v0.2.0 MSI holds: no launchers, desktop app, Shortcut, Dialog or CustomAction table."""
     t = good()
-    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain")]
+    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain", "fApp")]
     for name in ("Shortcut", "Dialog", "CustomAction"):
         del t[name]
     t["InstallUISequence"] = [{"Action": "CostFinalize"}, {"Action": "ExecuteAction"}]
@@ -92,6 +93,7 @@ def test_a_complete_package_passes():
     assert check_msi.problems(good()) == []
     paths = check_msi.install_paths(good())
     assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
+    assert paths["fApp"] == "bin\\freefall-windows-app.exe"
 
 
 def test_the_v020_package_fails_on_every_missing_piece():
@@ -99,6 +101,7 @@ def test_the_v020_package_fails_on_every_missing_piece():
     for needle in (
         "no freefall.cmd",
         "no bin\\freefall-brain.cmd",
+        "no bin\\freefall-windows-app.exe",
         "no Shortcut table",
         "ExitDialog",
         "WelcomeEulaDlg",
@@ -116,7 +119,11 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
         (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
+        (lambda t: t["File"].pop(6), "no bin\\freefall-windows-app.exe"),
         (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
+        # The terminal launcher is no longer the Start menu entry: the desktop app is.
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall.cmd"), "no Start menu entry"),
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-windows-app.exe"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
@@ -133,7 +140,7 @@ def test_each_missing_piece_fails(change, needle):
 
 def test_a_shortcut_to_the_file_key_and_a_dot_folder_pass():
     t = good()
-    t["Shortcut"][0]["Target"] = "[#fLaunch]"
+    t["Shortcut"][0]["Target"] = "[#fApp]"
     # "." adds no folder; "target:source" keeps the target.
     t["Directory"].append({"Directory": "dSame", "Directory_Parent": "INSTALLFOLDER", "DefaultDir": ".:src"})
     t["Component"][0]["Directory_"] = "dSame"
@@ -325,3 +332,6 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
     assert copied < check < script.index("4/4 MSI")
     assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]
+    app = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows-app.exe")')
+    assert copied < app < script.index("4/4 MSI")
+    assert 'throw "the desktop app needs a Visual C++ runtime DLL' in script[app:]

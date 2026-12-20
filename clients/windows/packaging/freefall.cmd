@@ -1,7 +1,9 @@
 @echo off
-rem Freefall (the Start menu entry): start the bundled brain in its own window
+rem Freefall in a terminal (the Start menu entry is the desktop app,
+rem bin\freefall-windows-app.exe): start the bundled brain in its own window
 rem unless one already answers, then ask for tasks and run each one with the
 rem Windows client in its default mode, dry-run: nothing is clicked or typed.
+rem Drive and Background are the client's own flags (--mode), never set here.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem freefall-brain.cmd (python.exe -I -B).
 setlocal EnableExtensions DisableDelayedExpansion
@@ -9,8 +11,10 @@ title Freefall
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
 
-echo Windows preview: Freefall plans each task and shows what it would do.
-echo It does not click or type yet.
+echo Freefall in a terminal, dry-run: it plans each task and shows what it
+echo would do, and does not click or type from here. To let it act, run
+echo freefall-windows --mode drive (you type drive to agree first) or
+echo --mode background --private APP in a terminal.
 echo.
 
 rem Is a brain answering? --fake: fake backends, so the check installs no

@@ -28,6 +28,9 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
+    app = exe.with_name("freefall-windows-app.exe")
+    app_bytes = pe(["KERNEL32.dll", "USER32.dll"])  # the desktop app, also without the VC runtime
+    app.write_bytes(app_bytes)
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"
@@ -60,3 +63,35 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == client
+    assert (stage / "bin" / app.name).read_bytes() == app_bytes
+
+
+@pytest.mark.skipif(sys.platform != "win32" and not shutil.which("pwsh"), reason="needs PowerShell")
+def test_msi_needs_the_desktop_app(tmp_path):
+    """The Start menu entry opens the desktop app: no MSI is built without it."""
+    script = tmp_path / SCRIPT
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(REPO / SCRIPT, script)
+    (tmp_path / CHECK_MSI).parent.mkdir(parents=True)
+    shutil.copyfile(REPO / CHECK_MSI, tmp_path / CHECK_MSI)
+    exe = tmp_path / "clients/target/release/freefall-windows.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(pe(["KERNEL32.dll"]))
+    command = r"""
+    $ErrorActionPreference = 'Stop'
+    function cargo { $global:LASTEXITCODE = 0 }
+    function Invoke-WebRequest { throw 'stopped before download' }
+    try {
+        & .\clients\windows\packaging\build-msi.ps1
+    } catch {
+        if ($_.Exception.Message -like 'the desktop app was not built: *freefall-windows-app.exe is missing') { exit 0 }
+        throw
+    }
+    exit 1
+    """
+    subprocess.run(
+        [shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=tmp_path,
+        timeout=30,
+        check=True,
+    )

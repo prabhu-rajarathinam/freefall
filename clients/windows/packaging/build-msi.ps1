@@ -3,7 +3,8 @@
   Build the Freefall MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
-  1. cargo build --locked --release of freefall-windows.
+  1. cargo build --locked --release of freefall-windows (the terminal
+     client) and freefall-windows-app (the desktop app, the Start menu entry).
   2. The python.org Windows embeddable Python (pinned version and SHA-256
      below). Its python.exe, DLLs and .pyd files are signed by the Python
      Software Foundation, so Windows Smart App Control (signed or reputable
@@ -48,8 +49,8 @@ $Stage = Join-Path $Out "stage"
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
-Write-Host "1/4 client (release)"
-# No build-machine paths in the binary: panic locations name the checkout
+Write-Host "1/4 client and desktop app (release)"
+# No build-machine paths in the binaries: panic locations name the checkout
 # and the cargo registry (which holds the user name); map both to neutral names.
 # The C runtime is linked in (crt-static): a clean Windows has no Visual C++
 # runtime, and the v0.2.0 client, which needed VCRUNTIME140.dll, could not
@@ -61,12 +62,21 @@ try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  # The desktop app (the Start menu entry) is required: an MSI without it
+  # would leave the Start menu entry pointing at nothing.
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows-app --bin freefall-windows-app
+  if ($LASTEXITCODE -ne 0) { throw "cargo build of the desktop app failed (workspace package freefall-windows-app)" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
+$AppExe = Join-Path $Root "clients\target\release\freefall-windows-app.exe"
+if (-not (Test-Path -LiteralPath $AppExe)) { throw "the desktop app was not built: $AppExe is missing" }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows-app.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows-app.exe")
+if ($LASTEXITCODE -ne 0) { throw "the desktop app needs a Visual C++ runtime DLL (see above)" }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -233,11 +243,12 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
-# The launchers: freefall.cmd (the Start menu entry) starts the brain through
-# freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
-# from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
-# new program ships. Written with CRLF line ends: cmd can miss a `goto` label
-# in a file with LF only, whatever the checkout's line ends are.
+# The launchers: freefall.cmd (the terminal launcher; the Start menu entry is
+# the desktop app) starts the brain through freefall-brain.cmd and asks for
+# tasks in dry-run; bin\freefall-brain.cmd runs that one from PATH, which
+# holds only bin\ (public #1105). cmd.exe runs them. Written with CRLF line
+# ends: cmd can miss a `goto` label in a file with LF only, whatever the
+# checkout's line ends are.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
 foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
@@ -255,7 +266,7 @@ $Body = $LicenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}') -r
 
 # Nothing in the package may name the checkout or the stage folder: fail the
 # build if any file does. The cargo home (the build user's profile) is checked
-# in the files we build ourselves: the client, the brain's own package, its
+# in the files we build ourselves: the client and the desktop app, the brain's own package, its
 # dist-info and the launcher. Not in the prebuilt PyPI wheels: their Rust
 # extensions (cryptography, pydantic-core, rpds-py) are built by their
 # maintainers on GitHub-hosted runners and carry that runner's
@@ -275,7 +286,7 @@ if ($Hits) {
   throw "build-machine paths left in the package (see above)"
 }
 
-# What still ships unsigned: the client (until it has a code-signing
+# What still ships unsigned: the client and the desktop app (until they have a code-signing
 # certificate) and the compiled parts of some dependency wheels. Smart App
 # Control judges these by reputation, not signature.
 $Unsigned = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object $PeFilter |

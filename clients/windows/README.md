@@ -96,7 +96,7 @@ and waits for Enter before the first frame. A run without a request only
 checks the connection: it asks nothing, claims no Drive and sends no frame.
 `--fake` runs post nothing and do not ask. A brain this client started itself
 (run without `--brain`) grants Drive to that run, as the Mac app does; the
-Start menu entry stays dry-run and its brain serves only its own launcher, so
+`freefall.cmd` launcher stays dry-run and its brain serves only that launcher, so
 close any other Freefall first. A brain started by hand
 (`freefall-brain.cmd`) grants Drive only when its config sets
 `drive_allowed = true`; without it the run stops with that hint. In Private
@@ -147,13 +147,17 @@ particular apps, Windows versions and display configurations.
 ## Packaging
 
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), the python.org Windows
-embeddable Python in `brain\python\` (version and SHA-256 pinned in the
-script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
-`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
-folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
-and `freefall-windows` both work by name in a new terminal (public #1105).
+the desktop app `freefall-windows-app.exe` (workspace package
+`freefall-windows-app`; the Start menu entry) and the terminal client
+`freefall-windows.exe`, both release builds in `bin\` (added to PATH), the
+python.org Windows embeddable Python in `brain\python\` (version and SHA-256
+pinned in the script), the brain and its dependencies next to it,
+`freefall-brain.cmd` to start it on loopback, and `freefall.cmd`, a terminal
+launcher that runs tasks in dry-run. The build fails if the desktop app does
+not build. Only `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the
+brain launcher one folder up: `freefall-brain.cmd` (arguments pass through,
+e.g. `--port 8799`), `freefall-windows` and `freefall-windows-app` all work by
+name in a new terminal (public #1105).
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
@@ -164,11 +168,11 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   stops it when the run ends; the brain also exits when the client's pipe to
   it closes. If the brain exits before it listens, never listens, or dies
   during the run, the error ends with the brain's own output, one `brain:`
-  line each. `--fake` never starts one (it is the Start menu entry's check),
+  line each. `--fake` never starts one (it is `freefall.cmd`'s check),
   and a client outside an install adds how to start a brain to "cannot reach
   the brain".
 
-- **The brain proves it is ours.** A brain the client or the Start menu entry
+- **The brain proves it is ours.** A brain the client or `freefall.cmd`
   starts gets a fresh 32-byte owner token in `FREEFALL_OWNER_TOKEN` (the
   entry makes it with the bundled Python). Every client run sends a fresh
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
@@ -183,16 +187,16 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   "brain not verified: this launch did not start the brain".
 
 - **A second launch.** A brain started with a token serves only the
-  Freefall that started it. A second Start menu launch, or
+  Freefall that started it. A second `freefall.cmd` launch, or
   `freefall-windows` in a terminal, while that brain runs is refused by
   it: the client says "another Freefall is running ... Close that Freefall
   first (on Windows, the "Freefall brain" window on the taskbar)" and exits
-  3, and the Start menu entry prints "Freefall is already running" at once
+  3, and `freefall.cmd` prints "Freefall is already running" at once
   instead of waiting a minute for a second brain that cannot get the port.
   If the first launch's brain window was closed, `freefall-windows` starts
   its own brain with a fresh token.
 
-- **Keys and hosted services.** The brain the client or the Start menu entry
+- **Keys and hosted services.** The brain the client or `freefall.cmd`
   starts keeps the keys set in the shell (that is where the planner's key
   lives on Windows), but runs with `serve --only-named-hosted`: the safety
   check and speech-to-text use a hosted model only when you named one
@@ -211,35 +215,41 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
   Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
-  entry "Freefall" (all users) runs `freefall.cmd`. It first says that the
-  Windows preview plans each task and shows what it would do, and does not
-  click or type yet. It starts the brain in its own minimized window through
+  entry "Freefall" (all users) opens the desktop app,
+  `bin\freefall-windows-app.exe`, which starts the brain itself. The
+  terminal launcher `freefall.cmd` (in the install folder) first says that it
+  runs tasks in dry-run (it shows what it would do and does not click or
+  type) and that `freefall-windows --mode drive` (you type `drive` to agree)
+  or `--mode background --private APP` lets Freefall act. It starts the brain in its own minimized window through
   `freefall-brain.cmd`, unless a brain already answers. It waits up to a
   minute for the connection check to pass (`freefall-windows --fake` with no
   task: fake backends, so the check installs no input hooks and captures no
   screen), then asks for tasks and runs each one with `freefall-windows` in
-  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
-  the build writes them with CRLF line ends. Apps and features lists Freefall
+  dry-run. `cmd.exe` runs both launchers; the build writes them with CRLF line
+  ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
 - **Package check.** Before installing anything, the `msi` CI job and the
   release job run `scripts/ci/check_msi.py tables` on the built MSI. It reads
   the MSI's own database and fails unless it ships `freefall.cmd`, both
-  `freefall-brain.cmd` copies, the client, the brain's `python.exe` and
-  `LICENSE.txt`, the Start menu entry running `freefall.cmd`, the PATH entry,
+  `freefall-brain.cmd` copies, the client, the desktop app, the brain's
+  `python.exe` and `LICENSE.txt`, the Start menu entry opening
+  `bin\freefall-windows-app.exe`, the PATH entry,
   the setup pages and the upgrade code. The v0.2.0 MSI had no launchers, no
   Start menu entry and no setup pages (public #1440, #1462). The same script
   runs locally with msitools: `python3 scripts/ci/check_msi.py tables <msi>`.
-- **No Visual C++ runtime needed.** The client links the C runtime in
+- **No Visual C++ runtime needed.** The client and the desktop app link the C runtime in
   (`+crt-static`): a clean Windows has no Visual C++ runtime, and the
   v0.2.0 client needed `VCRUNTIME140.dll`. The CI runners have that runtime,
-  so the build checks the client's imports (`check_msi.py imports`) instead.
+  so the build checks both programs' imports (`check_msi.py imports`)
+  instead, and the install check does so again on the installed copies.
 - **Install check.** The `msi` CI job and the release job run
   `packaging/check-msi.ps1` on the runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,
-  publisher, uninstall command), the Start menu entry and its target, the
+  publisher, uninstall command), the Start menu entry and its target (the
+  desktop app, which it does not start: no GUI runs on the CI runner), the
   installed files, that the installed brain imports, and, with the PATH a
-  new terminal gets, that `freefall-brain.cmd` and `freefall-windows` are
-  found by name and the brain starts by name. Then it uninstalls
+  new terminal gets, that `freefall-brain.cmd`, `freefall-windows` and
+  `freefall-windows-app` are found by name and the brain starts by name. Then it uninstalls
   and checks that the entry, the Start menu entry and the folder are gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or

@@ -3,9 +3,9 @@
 The v0.2.0 MSI had no setup screens and no Start menu entry: it copied files
 to Program Files and added bin\\ to PATH, so to a new user it looked like
 nothing happened. The installer now shows the license, its progress and a
-last page that names the install folder; a Start menu entry starts the brain
-and asks for tasks through a cmd launcher (no new program); and Apps and
-features lists Freefall. The CI and release msi jobs install the built MSI,
+last page that names the install folder; a Start menu entry opens the desktop
+app, which starts the brain (freefall.cmd stays as the terminal launcher);
+and Apps and features lists Freefall. The CI and release msi jobs install the built MSI,
 check all of that and remove it (check-msi.ps1). These tests read the files;
 the MSI is built and installed on Windows in CI.
 """
@@ -44,13 +44,13 @@ def test_the_package_keeps_its_identity():
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
-def test_a_start_menu_entry_runs_the_launcher():
+def test_a_start_menu_entry_opens_the_desktop_app():
     pkg = wxs().find(f"{W}Package")
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
     (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
+    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]bin\\freefall-windows-app.exe"
     assert link.get("WorkingDirectory") == "INSTALLFOLDER"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
@@ -154,10 +154,19 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
-def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+def test_the_build_ships_the_client_and_the_desktop_app_only():
+    # The programs the build copies in: the client and the desktop app (the
+    # Start menu entry), both built by cargo; cmd.exe runs the launchers.
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == ["clients\\target\\release\\freefall-windows.exe"]
+    assert copied == [
+        "clients\\target\\release\\freefall-windows.exe",
+        "clients\\target\\release\\freefall-windows-app.exe",
+    ]
+    assert "-p freefall-windows-app --bin freefall-windows-app" in SCRIPT
+    # Built under the same remapping and crt-static flags, restored afterwards.
+    build = SCRIPT[SCRIPT.index('$env:RUSTFLAGS = "') : SCRIPT.index("$env:RUSTFLAGS = $PreviousRustFlags")]
+    assert "-p freefall-windows --bin freefall-windows" in build and "-p freefall-windows-app" in build
+    assert 'imports (Join-Path $Stage "bin\\freefall-windows-app.exe")' in SCRIPT
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
@@ -184,7 +193,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         '"bin\\freefall-brain.cmd"',
         '[Environment]::GetEnvironmentVariable("Path", "Machine")',
         "& where.exe $Name",
-        '@("freefall-brain.cmd", "freefall-windows.exe")',
+        '@("freefall-brain.cmd", "freefall-windows.exe", "freefall-windows-app.exe")',
         'cmd.exe /d /c "freefall-brain.cmd --help"',
         "$env:Path = $OldPath",
         # Public #1131: bin\ is on the machine PATH and gone after uninstall;
@@ -213,9 +222,11 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert '"%CLIENT%" --fake >nul 2>&1 && goto ready' in body
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
-    # Says plainly, before anything, that the Windows preview does not act yet.
-    notice = START.index("It does not click or type yet.")
-    assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
+    # Says plainly, before anything, that this launcher runs in dry-run and
+    # how to let Freefall act instead (the client's own flags).
+    notice = START.index("does not click or type from here.")
+    assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it" in START
+    assert "--mode drive" in START and "It does not click or type yet." not in START
     assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
@@ -324,6 +335,9 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         'DisplayName -ceq "Freefall"',
         "Start Menu\\Programs\\Freefall.lnk",
         'Join-Path $InstallDir "freefall.cmd"',
+        'Join-Path $InstallDir "bin\\freefall-windows-app.exe"',
+        '"bin\\freefall-windows.exe", "bin\\freefall-windows-app.exe"',
+        "& $Python -I -B $CheckMsi imports (Join-Path $InstallDir $Exe)",
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",

@@ -1,4 +1,4 @@
-# Freefall clients for Windows and Linux
+﻿# Freefall clients for Windows and Linux
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS
 client is the Swift package in `app/` (moving to `clients/macos/`). Layout,
@@ -51,6 +51,23 @@ PCM16 in 30 ms chunks, then `input.audio.end`; the brain transcribes it with
 its speech-to-text and the run prints `heard: <transcript>`. The microphone
 opens only after the recipients yes and closes at Enter. `--fake` never opens
 the microphone or asks; `--fake --voice-file` sends the file.
+
+## Windows and macOS features
+
+What the macOS app does that the Windows MSI ships too, and what is still
+pending. Windows is a preview; report differences on your setup.
+
+| macOS app feature | Windows | How on Windows |
+|---|---|---|
+| App that starts its own brain | Ships | Desktop tray app `freefall-windows-app.exe`, the Start menu entry "Freefall" |
+| Typed tasks | Ships | Desktop app; `freefall-windows --text`; `freefall.cmd` (dry-run) |
+| Modes: dry-run, guide, background, drive | Ships | `freefall-windows --mode`; Drive asks you to type `drive` first, on every run |
+| Voice input (push to talk) | Ships in the terminal client | `freefall-windows --voice` (microphone) or `--voice-file` |
+| Overlay companion (on-screen pointer and drawings) | Pending | |
+| Spoken replies | Pending | |
+| Live mode | Pending | |
+| Local speech models (picker in the app) | Pending | |
+| Signed app | Pending | The MSI and both programs are not code-signed yet; the bundled Python is |
 
 ## Linux client
 
