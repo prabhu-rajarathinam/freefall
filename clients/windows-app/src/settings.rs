@@ -64,6 +64,18 @@ pub struct Settings {
     /// FREEFALL_LIVE_PROVIDER). Empty: the app's default
     /// (`gemini-live:gemini-live-1`).
     pub live_provider: String,
+    /// One-time Setup was finished ([`crate::setup`]). Missing in older files:
+    /// false, so the first start after an update shows Setup once.
+    pub setup_done: bool,
+    /// The app version Setup was finished for. Empty before Setup; an app
+    /// update gives another version, so Setup runs once again.
+    pub setup_version: String,
+    /// Drive remembered: you typed `drive` once in Setup, so Drive tasks and
+    /// Drive Live sessions do not ask again and Drive stays selected after a
+    /// run. Off (the default): every Drive run asks for the typed word and
+    /// falls back to Dry-run. A preference, not a secret, kept here (never in
+    /// Credential Manager).
+    pub allow_drive: bool,
 }
 
 impl Default for Settings {
@@ -81,6 +93,9 @@ impl Default for Settings {
             task_seconds: 120,
             speak_replies: false,
             live_provider: String::new(),
+            setup_done: false,
+            setup_version: String::new(),
+            allow_drive: false,
         }
     }
 }
@@ -112,6 +127,7 @@ impl Settings {
         self.provider = self.provider.trim().to_string();
         self.stt = self.stt.trim().to_string();
         self.live_provider = self.live_provider.trim().to_string();
+        self.setup_version = self.setup_version.trim().to_string();
         self.private_app = self
             .private_app
             .take()
@@ -327,6 +343,48 @@ mod tests {
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["FREEFALL_LIVE_PROVIDER", "OPENAI_API_KEY"]);
         assert!(!format!("{env:?}").contains("sk-live-test-secret"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn setup_and_allow_drive_default_off_and_round_trip() {
+        let d = Settings::default();
+        assert!(!d.setup_done && d.setup_version.is_empty() && !d.allow_drive);
+        assert!(d.confirmations, "confirmations stay on by default");
+        let path = temp("setup");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // An older settings file has none of the new fields: loads as never
+        // set up (so Setup runs once after the update), Drive not allowed.
+        std::fs::write(&path, r#"{"provider":"openai:gpt-5","confirmations":false}"#).unwrap();
+        let old = Settings::load(&path);
+        assert!(!old.setup_done);
+        assert!(old.setup_version.is_empty());
+        assert!(!old.allow_drive);
+        assert!(!old.confirmations && old.provider == "openai:gpt-5", "old values kept");
+        let s = Settings {
+            setup_done: true,
+            setup_version: " 1.4.0 ".into(),
+            allow_drive: true,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        let back = Settings::load(&path);
+        assert!(back.setup_done);
+        assert_eq!(back.setup_version, "1.4.0");
+        assert!(back.allow_drive);
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("\"setup_done\": true"), "{stored}");
+        assert!(stored.contains("\"setup_version\": \"1.4.0\""), "{stored}");
+        assert!(stored.contains("\"allow_drive\": true"), "{stored}");
+        // Drive is still never a starting mode, whatever allow_drive says.
+        std::fs::write(
+            &path,
+            r#"{"mode":"drive","allow_drive":true,"setup_done":true,"setup_version":"1.4.0"}"#,
+        )
+        .unwrap();
+        let edited = Settings::load(&path);
+        assert_eq!(edited.mode, Mode::DryRun);
+        assert!(edited.allow_drive);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

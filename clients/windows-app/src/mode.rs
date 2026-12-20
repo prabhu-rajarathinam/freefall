@@ -1,14 +1,29 @@
 //! Which modes the app offers, and the Drive rule.
 //!
 //! The rule is the CLI's (`consent::Gate::allow_drive`): a real Drive run
-//! asks the user to type `drive` before it connects, on every run. The app
-//! keeps it so: selecting Drive in the menu only arms the question; the run
-//! asks it in a dialog with a text field; the answer is never kept, never
+//! asks for the typed word `drive` before it connects. By default the app
+//! asks on every run: selecting Drive in the menu only arms the question; the
+//! run asks it in a dialog with a text field; the answer is never kept, never
 //! inferred from the selection, and never taken from speech. After a Drive
 //! run the selection falls back to Dry-run, and Drive is never saved as the
 //! starting mode.
+//!
+//! The remembered opt-in (`Settings::allow_drive`) is the one way the word is
+//! not asked again: the user typed `drive` once in the one-time Setup. Then
+//! the app's answer layer answers the core gate's Drive question with the
+//! word `drive` itself ([`remembered`]); the core gate is unchanged and still
+//! checks the word, and a Drive run or Live stays selected afterwards
+//! ([`after_run_allowed`]). With `allow_drive` off, every Drive run asks and
+//! falls back as before.
 
 use freefall_client_core::protocol::Mode;
+
+/// Drive's menu hint while every run asks for the typed word.
+pub const DRIVE_HINT_ASK: &str = "moves your real mouse and types real keys; you type drive before every run";
+
+/// Drive's menu hint while the remembered opt-in from Setup is on.
+pub const DRIVE_HINT_ALLOWED: &str =
+    "moves your real mouse and types real keys; allowed - you typed drive once in Setup";
 
 /// The modes in the menu, in order.
 pub const MODES: [Mode; 4] = [Mode::DryRun, Mode::Background, Mode::Guide, Mode::Drive];
@@ -31,14 +46,34 @@ pub fn label(mode: Mode) -> &'static str {
     }
 }
 
-/// What the menu says under each mode.
+/// What the menu says under each mode (Drive: asked every run).
 pub fn hint(mode: Mode) -> &'static str {
+    hint_for(mode, false)
+}
+
+/// What the menu says under each mode, with Drive's remembered opt-in.
+pub fn hint_for(mode: Mode, allow_drive: bool) -> &'static str {
     match mode {
         Mode::DryRun => "plans only; nothing is clicked or typed",
         Mode::Background => "acts on the Private app only, without moving your pointer",
         Mode::Guide => "shows where to click; never acts",
-        Mode::Drive => "moves your real mouse and types real keys; you type drive before every run",
+        Mode::Drive if allow_drive => DRIVE_HINT_ALLOWED,
+        Mode::Drive => DRIVE_HINT_ASK,
     }
+}
+
+/// The core gate's Drive word rule (`Gate::allow_drive`): the trimmed answer
+/// is exactly `drive`, in any letter case.
+pub fn drive_word_ok(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("drive")
+}
+
+/// The answer the app gives the runner's Drive question without asking the
+/// user, when the remembered opt-in is on: the word `drive`, so the core gate
+/// still receives and checks it. None: ask the user as usual. The recipients
+/// question is never answered here.
+pub fn remembered(ask: Ask, allow_drive: bool) -> Option<String> {
+    (ask == Ask::Drive && allow_drive).then(|| "drive".to_string())
 }
 
 /// Whether `mode` can run with this privacy setting: Background acts on one
@@ -65,7 +100,19 @@ pub fn select(current: Mode, requested: Mode, source: Source) -> Result<Mode, St
 
 /// The selection after a run ends: Drive is never kept for the next run.
 pub fn after_run(mode: Mode) -> Mode {
-    if mode == Mode::Drive { Mode::DryRun } else { mode }
+    after_run_allowed(mode, false)
+}
+
+/// The selection after a run ends with the remembered Drive opt-in: while
+/// `allow_drive` is off, Drive falls back to Dry-run as before; while it is
+/// on, Drive stays selected (the opt-in is the consent; the user can switch
+/// modes anytime).
+pub fn after_run_allowed(mode: Mode, allow_drive: bool) -> Mode {
+    if mode == Mode::Drive && !allow_drive {
+        Mode::DryRun
+    } else {
+        mode
+    }
 }
 
 /// The mode a saved setting may start with: never Drive.
@@ -201,5 +248,53 @@ mod tests {
         assert!(run(false, "drive").is_err());
         assert_eq!(answer(Ask::Recipients, true, ""), Some("y".into()));
         assert_eq!(answer(Ask::Recipients, false, "y"), Some("n".into()));
+    }
+
+    #[test]
+    fn the_typed_word_rule_matches_the_core_gate() {
+        for ok in ["drive", " Drive ", "DRIVE", "\tdrive\r\n"] {
+            assert!(drive_word_ok(ok), "{ok:?}");
+        }
+        for bad in ["", "  ", "yes", "y", "ok", "drive mode", "driven", "Dryve"] {
+            assert!(!drive_word_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_remembered_opt_in_answers_drive_with_the_word_and_nothing_else() {
+        // Off: nothing is answered; the app asks the user as before.
+        assert_eq!(remembered(Ask::Drive, false), None);
+        assert_eq!(remembered(Ask::Recipients, false), None);
+        // On: only the Drive question is answered, with the word the core
+        // gate checks; the recipients question still goes to the user.
+        assert_eq!(remembered(Ask::Drive, true).as_deref(), Some("drive"));
+        assert_eq!(remembered(Ask::Recipients, true), None);
+        // The real core gate accepts the remembered answer.
+        let reply = remembered(Ask::Drive, true);
+        let mut gate = Gate::new(None, true, Box::new(move |_: &str| reply.clone()));
+        assert!(gate.allow_drive(&mut |_| {}).is_ok());
+    }
+
+    #[test]
+    fn drive_stays_selected_after_a_run_only_with_the_remembered_opt_in() {
+        // Off (the default): unchanged, Drive falls back to Dry-run.
+        assert_eq!(after_run_allowed(Mode::Drive, false), Mode::DryRun);
+        assert_eq!(after_run(Mode::Drive), Mode::DryRun);
+        // On: Drive stays selected; other modes are untouched either way.
+        assert_eq!(after_run_allowed(Mode::Drive, true), Mode::Drive);
+        for mode in [Mode::DryRun, Mode::Background, Mode::Guide] {
+            assert_eq!(after_run_allowed(mode, true), mode);
+            assert_eq!(after_run_allowed(mode, false), mode);
+        }
+        // The saved starting mode is still never Drive, opt-in or not.
+        assert_eq!(startable(Mode::Drive), Mode::DryRun);
+        // Voice still never selects Drive.
+        assert!(select(Mode::DryRun, Mode::Drive, Source::Voice).is_err());
+        // The hint and menu wording follow the opt-in.
+        assert_eq!(hint(Mode::Drive), DRIVE_HINT_ASK);
+        assert_eq!(hint_for(Mode::Drive, false), DRIVE_HINT_ASK);
+        assert_eq!(hint_for(Mode::Drive, true), DRIVE_HINT_ALLOWED);
+        assert!(DRIVE_HINT_ALLOWED.contains("typed drive once in Setup"));
+        assert_eq!(hint_for(Mode::Guide, true), hint(Mode::Guide));
     }
 }

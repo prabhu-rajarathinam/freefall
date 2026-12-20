@@ -57,6 +57,7 @@ use crate::mode::{self, Ask, MODES, Source};
 use crate::overlay::{DrawUpdate, Drawing, Ink, Overlay};
 use crate::session::{self, Event, Running};
 use crate::settings::{self, KEY_NAMES, STT_CHOICES, Secret, Settings};
+use crate::setup;
 use crate::speech::Speaker;
 use crate::status;
 use crate::stt;
@@ -73,6 +74,7 @@ const MAIN_CLASS: PCWSTR = w!("FreefallWindowsApp");
 const SETTINGS_CLASS: PCWSTR = w!("FreefallWindowsAppSettings");
 const PROMPT_CLASS: PCWSTR = w!("FreefallDrivePrompt");
 const CONFIRM_CLASS: PCWSTR = w!("FreefallConfirmDialog");
+const SETUP_CLASS: PCWSTR = w!("FreefallSetupDialog");
 
 // The task window. Send is IDOK, so Enter in the task field sends.
 const ID_SEND: i32 = IDOK.0;
@@ -97,6 +99,7 @@ const MENU_MODE: usize = 1010; // + index in MODES
 const MENU_STOP: usize = 1020;
 const MENU_SETTINGS: usize = 1021;
 const MENU_LIVE: usize = 1022;
+const MENU_SETUP: usize = 1023;
 const MENU_QUIT: usize = 1030;
 
 // The settings window.
@@ -117,6 +120,9 @@ const ID_BRAIN_URL: i32 = 214;
 const ID_BRAIN_PYTHON: i32 = 215;
 const ID_SPEAK: i32 = 219;
 const ID_CONFIRM_WARN: i32 = 223;
+const ID_SETUP_AGAIN: i32 = 224;
+const ID_ALLOW_DRIVE: i32 = 225;
+const ID_ALLOW_DRIVE_WORD: i32 = 226;
 // Ids must stay unique within the Settings window: ID_STT_CURRENT is 220 and
 // ID_CONFIRM_WARN was moved off 220 for the same reason.
 const ID_LIVE_PROVIDER: i32 = 217;
@@ -139,14 +145,24 @@ const ID_PROMPT_EDIT: i32 = 301;
 const ID_CONFIRM_SUMMARY: i32 = 401;
 const ID_CONFIRM_COUNTDOWN: i32 = 402;
 
+// The one-time Setup dialog.
+const ID_SETUP_SUMMARY: i32 = 502;
+const ID_SETUP_DRIVE: i32 = 503;
+const ID_SETUP_DRIVE_WORD: i32 = 504;
+const ID_SETUP_CONFIRM: i32 = 505;
+const ID_SETUP_NOTE: i32 = 506;
+const ID_SETUP_SETTINGS: i32 = 507;
+
 const TIMER_PTT: usize = 1;
 const TIMER_BRAIN: usize = 2;
 const TIMER_CONFIRM: usize = 3;
 const HOTKEY_ID: i32 = 1;
 const VK_LBUTTON: u32 = 0x01;
-// Edit-control messages (Win32_UI_Controls is not needed for three numbers).
+// Edit- and combo-box messages (Win32_UI_Controls is not needed for numbers).
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
+const CB_DELETEITEM: u32 = 0x0144;
+const CB_INSERTSTRING: u32 = 0x014A;
 const BST_CHECKED: isize = 1;
 const LOG_LIMIT: i32 = 60_000;
 
@@ -197,6 +213,9 @@ struct App {
     /// Live mode as the window shows it (Off, Connecting, Live, Muted,
     /// Stopped, transcripts, activity); off by default.
     live: LiveUi,
+    /// Whether the mode list's Drive entry carries the remembered-opt-in
+    /// hint (`hint_for(Drive, true)`); updated when Setup or Settings change it.
+    combo_drive_allowed: bool,
 }
 
 /// What the speech-model worker reports to the window thread.
@@ -337,6 +356,17 @@ thread_local! {
     static SETTINGS_HWND: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static PROMPT_RESULT: RefCell<Option<(bool, String)>> = const { RefCell::new(None) };
+    /// The Setup dialog's outcome once it finishes or closes; None while open.
+    static SETUP_RESULT: RefCell<Option<SetupClose>> = const { RefCell::new(None) };
+    /// The open Setup dialog's window, 0 while none is open (at most one).
+    static SETUP_HWND: Cell<isize> = const { Cell::new(0) };
+}
+
+/// How the Setup dialog was closed: Finish setup (the form to validate and
+/// save) or Later / X (nothing is saved and setup stays not done).
+enum SetupClose {
+    Finish(setup::Form),
+    Later,
 }
 
 /// Run `f` on the app state, unless it is already in use further up the
@@ -518,6 +548,7 @@ pub fn run(options: Options) -> Result<(), String> {
             stt_tx,
             stt_rx,
             live: LiveUi::new(),
+            combo_drive_allowed: false,
         })
     });
     if let Some(e) = overlay_error {
@@ -542,6 +573,22 @@ pub fn run(options: Options) -> Result<(), String> {
     unsafe { SetTimer(Some(hwnd), TIMER_BRAIN, 2000, None) };
     if !options.tray_only {
         show(hwnd);
+    }
+    // One-time Setup: the first launch after an install and the first launch
+    // after an app version update (setup_version differs). Later or X saves
+    // nothing, so it appears again on the next start.
+    let need_setup = with_app(|app| setup::needed(&app.settings, setup::APP_VERSION)).unwrap_or(false);
+    if need_setup {
+        with_app(|app| {
+            log(
+                app,
+                &format!(
+                    "setup: one-time setup for app version {} (first launch after install or update)",
+                    setup::APP_VERSION
+                ),
+            )
+        });
+        run_setup(hwnd);
     }
     pump();
     Ok(())
@@ -815,11 +862,16 @@ fn refresh(app: &mut App) {
     } else {
         status::readiness(&app.brain_status, running)
     };
-    let headline = if app.settings.confirmations {
+    let mut headline = if app.settings.confirmations {
         format!("Freefall: {state}")
     } else {
         format!("Freefall: {state} - {}", status::CONFIRMATIONS_OFF)
     };
+    // Drive selected with the remembered opt-in from Setup: say why no
+    // typed-`drive` dialog appears (status line and tray tooltip alike).
+    if let Some(note) = status::drive_note(app.mode, app.settings.allow_drive) {
+        headline = format!("{headline} - {note}");
+    }
     set_text(hwnd, ID_STATUS, &headline);
     let url = app
         .brain
@@ -846,6 +898,19 @@ fn refresh(app: &mut App) {
         format!("Not sharing. A task or Live shares {what} with the brain, after you accept who receives it.")
     };
     set_text(hwnd, ID_SHARING, &sharing);
+    // The mode list's Drive entry follows the remembered opt-in.
+    if app.combo_drive_allowed != app.settings.allow_drive {
+        app.combo_drive_allowed = app.settings.allow_drive;
+        if let Some(i) = MODES.iter().position(|m| *m == Mode::Drive) {
+            send(hwnd, ID_MODE, CB_DELETEITEM, i, 0);
+            let entry = wide(&format!(
+                "{}: {}",
+                mode::label(Mode::Drive),
+                mode::hint_for(Mode::Drive, app.settings.allow_drive)
+            ));
+            send(hwnd, ID_MODE, CB_INSERTSTRING, i, entry.as_ptr() as isize);
+        }
+    }
     if let Some(i) = MODES.iter().position(|m| *m == app.mode) {
         send(hwnd, ID_MODE, CB_SETCURSEL, i, 0);
     }
@@ -981,6 +1046,7 @@ fn request(app: &App, kind: session::RequestKind, text: String) -> session::Requ
         fake: app.options.fake,
         consent_file: consent::default_path(),
         confirmations: app.settings.confirmations,
+        allow_drive: app.settings.allow_drive,
         overlay: app.overlay.is_some(),
         live_provider: None,
         speak: false,
@@ -989,8 +1055,10 @@ fn request(app: &App, kind: session::RequestKind, text: String) -> session::Requ
 }
 
 /// The request for Live mode: its own voice + screen session, until stopped
-/// (`seconds: 0`), in the selected mode (Drive still asks for the typed word).
-/// "Speak replies" decides whether the Live model's voice plays.
+/// (`seconds: 0`), in the selected mode. In Drive, Live asks for the typed
+/// word per start unless `allow_drive` was remembered from Setup; the app's
+/// question/answer layer answers it there. "Speak replies" decides whether
+/// the Live model's voice plays.
 fn live_request(app: &App, provider: String) -> session::Request {
     let b = app.brain.as_ref().expect("the caller checked the brain first");
     session::Request {
@@ -1004,6 +1072,7 @@ fn live_request(app: &App, provider: String) -> session::Request {
         fake: app.options.fake,
         consent_file: consent::default_path(),
         confirmations: app.settings.confirmations,
+        allow_drive: app.settings.allow_drive,
         overlay: app.overlay.is_some(),
         live_provider: Some(provider),
         speak: app.settings.speak_replies,
@@ -1124,7 +1193,9 @@ fn on_worker(app: &mut App) {
                 app.deny_confirm();
                 let was_live = app.running.as_ref().is_some_and(Running::is_live);
                 app.running = None;
-                app.mode = mode::after_run(m);
+                // Drive falls back to Dry-run after a run unless the opt-in was
+                // remembered from Setup; then Drive stays selected.
+                app.mode = mode::after_run_allowed(m, app.settings.allow_drive);
                 // The task ended (done, stopped or failed): the drawings go.
                 app.clear_overlay();
                 let ours = app.brain.as_ref().is_some_and(|b| b.owner_token.is_some());
@@ -1152,10 +1223,17 @@ fn on_worker(app: &mut App) {
                     }
                 }
                 if m == Mode::Drive {
-                    log(
-                        app,
-                        "Drive ended; the next task is Dry-run unless you choose Drive again",
-                    );
+                    if app.settings.allow_drive {
+                        log(
+                            app,
+                            "Drive ended; Drive stays selected (allowed - you typed drive once in Setup)",
+                        );
+                    } else {
+                        log(
+                            app,
+                            "Drive ended; the next task is Dry-run unless you choose Drive again",
+                        );
+                    }
                 }
             }
         }
@@ -1322,10 +1400,18 @@ fn select_mode(app: &mut App, requested: Mode) {
             }
             app.mode = m;
             if m == Mode::Drive {
-                reply(
-                    app,
-                    "Drive: each task asks you to type drive first. Drive is never kept after the task.",
-                );
+                if app.settings.allow_drive {
+                    reply(
+                        app,
+                        "Drive: allowed - you typed drive once in Setup. Tasks and Live run without asking again; \
+                         switch modes anytime or turn Allow Drive off in Run setup again or Settings.",
+                    );
+                } else {
+                    reply(
+                        app,
+                        "Drive: each task asks you to type drive first. Drive is never kept after the task.",
+                    );
+                }
             }
         }
         Err(e) => reply(app, &e),
@@ -1479,7 +1565,9 @@ fn quit(hwnd: HWND) {
 }
 
 fn tray_menu(hwnd: HWND) {
-    let Some((current, running, live_on)) = with_app(|a| (a.mode, a.running.is_some(), a.live.is_on())) else {
+    let Some((current, running, live_on, allow_drive)) =
+        with_app(|a| (a.mode, a.running.is_some(), a.live.is_on(), a.settings.allow_drive))
+    else {
         return;
     };
     // SAFETY: a popup menu owned here and destroyed below.
@@ -1488,10 +1576,10 @@ fn tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show Freefall"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         for (i, m) in MODES.iter().enumerate() {
-            let label = if *m == Mode::Drive {
-                wide("Drive (type drive before each task)")
-            } else {
-                wide(mode::label(*m))
+            let label = match (*m, allow_drive) {
+                (Mode::Drive, true) => wide("Drive (allowed - typed once in Setup)"),
+                (Mode::Drive, false) => wide("Drive (type drive before each task)"),
+                _ => wide(mode::label(*m)),
             };
             let flags = if *m == current {
                 MF_STRING | MF_CHECKED
@@ -1512,6 +1600,8 @@ fn tray_menu(hwnd: HWND) {
         };
         let _ = AppendMenuW(menu, stop_flags, MENU_STOP, w!("Stop"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
+        let setup_label = wide(setup::RUN_AGAIN);
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETUP, PCWSTR(setup_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
         let mut pt = POINT::default();
@@ -1540,6 +1630,7 @@ fn tray_menu(hwnd: HWND) {
             with_app(stop);
         }
         MENU_SETTINGS => open_settings(),
+        MENU_SETUP => run_setup(hwnd),
         MENU_QUIT => quit(hwnd),
         c if (MENU_MODE..MENU_MODE + MODES.len()).contains(&c) => {
             with_app(|a| select_mode(a, MODES[c - MENU_MODE]));
@@ -1703,7 +1794,7 @@ fn open_settings() {
     }
     // Two columns: the brain, keys and privacy on the left; speech on the
     // right, with the four local speech models.
-    let (width, height) = (960, 720);
+    let (width, height) = (960, 790);
     let (x, y) = centered(width, height);
     // SAFETY: a top-level window of our own class.
     let Ok(hwnd) = (unsafe {
@@ -1804,6 +1895,27 @@ fn open_settings() {
     // Persistent warning while the checkbox is off (and stays off as saved).
     control(hwnd, label, "", 0, ID_CONFIRM_WARN, [12, y, 460, 32]);
     y += 34;
+    // Allow Drive mode: remembered from Setup (or typed once here). Turning it
+    // off brings back the typed-`drive` prompt before every Drive task.
+    control(
+        hwnd,
+        button,
+        "Allow Drive mode (type drive once; Drive tasks then run without asking again)",
+        tab | BS_AUTOCHECKBOX as u32,
+        ID_ALLOW_DRIVE,
+        [12, y, 460, 22],
+    );
+    y += 24;
+    control(
+        hwnd,
+        label,
+        "Type drive to allow it (once):",
+        0,
+        0,
+        [12, y + 3, 150, 20],
+    );
+    control(hwnd, edit, "", field, ID_ALLOW_DRIVE_WORD, [166, y, 306, 24]);
+    y += 32;
     control(
         hwnd,
         button,
@@ -1858,6 +1970,14 @@ fn open_settings() {
         [166, y - 4, 306, 30],
     );
     y += 28;
+    control(
+        hwnd,
+        button,
+        setup::RUN_AGAIN,
+        tab | BS_PUSHBUTTON as u32,
+        ID_SETUP_AGAIN,
+        [12, y, 160, 30],
+    );
     control(
         hwnd,
         button,
@@ -1952,6 +2072,9 @@ fn fill_settings(app: &mut App, hwnd: HWND) {
     set_text(hwnd, ID_STT, &s.stt);
     set_checked(hwnd, ID_CONFIRM, s.confirmations);
     confirm_warning(hwnd, s.confirmations);
+    set_checked(hwnd, ID_ALLOW_DRIVE, s.allow_drive);
+    set_text(hwnd, ID_ALLOW_DRIVE_WORD, "");
+    enable(hwnd, ID_ALLOW_DRIVE_WORD, s.allow_drive);
     set_checked(hwnd, ID_LOGIN, s.launch_at_login);
     set_checked(hwnd, ID_SPEAK, s.speak_replies);
     set_checked(hwnd, ID_FULL, s.private_app.is_none());
@@ -2243,6 +2366,19 @@ fn save_settings(hwnd: HWND) {
     s.provider = get_text(hwnd, ID_PROVIDER);
     s.stt = get_text(hwnd, ID_STT);
     s.confirmations = checked(hwnd, ID_CONFIRM);
+    // Allow Drive mode: turning it on when it was off needs the typed word
+    // `drive` once (the same rule as Setup and the core gate); already on
+    // stays on without retyping; off returns to the per-task prompt.
+    s.allow_drive = checked(hwnd, ID_ALLOW_DRIVE);
+    let form = setup::Form {
+        allow_drive: s.allow_drive,
+        confirmations: s.confirmations,
+        typed_drive: get_text(hwnd, ID_ALLOW_DRIVE_WORD),
+    };
+    if let Err(e) = setup::validate(&before, &form) {
+        note(&e);
+        return;
+    }
     s.launch_at_login = checked(hwnd, ID_LOGIN);
     s.speak_replies = checked(hwnd, ID_SPEAK);
     s.private_app = if checked(hwnd, ID_PRIVATE) {
@@ -2285,14 +2421,7 @@ fn save_settings(hwnd: HWND) {
     {
         problems.push(e);
     }
-    let restart = (&s.provider, &s.stt, &s.brain_url, &s.brain_python, &s.live_provider)
-        != (
-            &before.provider,
-            &before.stt,
-            &before.brain_url,
-            &before.brain_python,
-            &before.live_provider,
-        );
+    let restart = setup::brain_restart_needed(&before, &s);
     with_app(|a| {
         a.settings = s.clone();
         a.speech.set_enabled(s.speak_replies);
@@ -2308,13 +2437,21 @@ fn save_settings(hwnd: HWND) {
         refresh(a);
         refresh_stt_view(a, hwnd);
     });
+    // The typed word is not kept in the window once saved (it is not a key;
+    // the remembered preference is `allow_drive` in the settings file).
+    set_text(hwnd, ID_ALLOW_DRIVE_WORD, "");
     if problems.is_empty() {
         let confirm = if s.confirmations {
             ""
         } else {
             " Safety confirmations are OFF: the brain skips its confirmations; quitting an app or closing a window still asks."
         };
-        note(&format!("Saved.{confirm}"));
+        let drive = if s.allow_drive {
+            " Drive mode is allowed (you typed drive once); Drive stays selected after a task."
+        } else {
+            " Drive mode asks you to type drive before every task."
+        };
+        note(&format!("Saved.{confirm}{drive}"));
     } else {
         note(&problems.join(" "));
     }
@@ -2332,6 +2469,21 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 (ID_KEY_SAVE, BN_CLICKED) => save_key(hwnd, false),
                 (ID_KEY_REMOVE, BN_CLICKED) => save_key(hwnd, true),
                 (ID_CONFIRM, BN_CLICKED) => confirm_warning(hwnd, checked(hwnd, ID_CONFIRM)),
+                (ID_ALLOW_DRIVE, BN_CLICKED) => {
+                    let on = checked(hwnd, ID_ALLOW_DRIVE);
+                    enable(hwnd, ID_ALLOW_DRIVE_WORD, on);
+                    if on && let Some(e) = item(hwnd, ID_ALLOW_DRIVE_WORD) {
+                        // SAFETY: our own control.
+                        unsafe {
+                            let _ = SetFocus(Some(e));
+                        }
+                    }
+                }
+                (ID_SETUP_AGAIN, BN_CLICKED) => {
+                    if let Some(main) = with_app(|a| a.hwnd) {
+                        run_setup(main);
+                    }
+                }
                 (id, BN_CLICKED) if model_button(id, ID_MODEL_INSTALL).is_some() => {
                     let i = model_button(id, ID_MODEL_INSTALL).unwrap_or(0);
                     start_model_op(hwnd, stt::Request::Install(stt::MODELS[i].spec));
@@ -2360,10 +2512,306 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
 fn close_settings(hwnd: HWND) {
     // The key field never outlives the window.
     set_text(hwnd, ID_KEY, "");
+    set_text(hwnd, ID_ALLOW_DRIVE_WORD, "");
     SETTINGS_HWND.with(|c| c.set(0));
     // SAFETY: our own window.
     unsafe {
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+// ------------------------------------------------------------ setup dialog
+
+/// The one-time Setup dialog (first launch after install or update) and
+/// "Run setup again...". Shown on the window thread until Finish setup (the
+/// form is validated, saved, and applied: brain restart, UI and status
+/// refresh) or Later / X (nothing is saved; setup stays not done for this
+/// version, so it appears again on the next start). At most one at a time.
+fn run_setup(owner: HWND) {
+    let open = SETUP_HWND.with(Cell::get);
+    if open != 0 {
+        show(hwnd_from(open));
+        return;
+    }
+    loop {
+        let Some((before, path)) = with_app(|a| (a.settings.clone(), a.settings_path.clone())) else {
+            return;
+        };
+        let form = match setup_dialog(owner, &before) {
+            Some(SetupClose::Finish(form)) => form,
+            Some(SetupClose::Later) | None => {
+                with_app(|app| {
+                    log(
+                        app,
+                        "setup: closed without finishing; Setup shows again on the next start",
+                    )
+                });
+                return;
+            }
+        };
+        let saved = match setup::apply(&before, &form, setup::APP_VERSION) {
+            Ok(s) => s,
+            Err(e) => {
+                message(Some(owner), &e, setup::TITLE, MB_OK | MB_ICONERROR | MB_TOPMOST);
+                continue;
+            }
+        };
+        if let Some(p) = &path
+            && let Err(e) = saved.save(p)
+        {
+            message(Some(owner), &e, setup::TITLE, MB_OK | MB_ICONERROR | MB_TOPMOST);
+            continue;
+        }
+        with_app(|app| apply_setup(app, saved));
+        return;
+    }
+}
+
+/// Finish setup was saved: update the app's settings, restart the brain the
+/// app started if what it is given changed (or it is not running), refresh
+/// the task window, tray tooltip, an open Settings window and the Drive
+/// hint, and log what the policy is now.
+fn apply_setup(app: &mut App, saved: Settings) {
+    let before = std::mem::replace(&mut app.settings, saved.clone());
+    app.speech.set_enabled(saved.speak_replies);
+    if mode::available(app.mode, app.settings.private_app.as_deref()).is_err() {
+        app.mode = Mode::DryRun;
+    }
+    if saved.hotkey != before.hotkey || !app.hotkey_ok {
+        register_hotkey(app);
+    }
+    if setup::brain_restart_needed(&before, &saved) || matches!(app.brain_status, status::Brain::Off(_)) {
+        start_brain(app);
+    }
+    log(
+        app,
+        &format!(
+            "setup: finished (app version {}); Allow Drive: {}; safety confirmations: {}",
+            saved.setup_version,
+            if saved.allow_drive {
+                "on (no typed drive prompt per task; Drive stays selected)"
+            } else {
+                "off (type drive before every Drive task)"
+            },
+            if saved.confirmations { "on" } else { "OFF" }
+        ),
+    );
+    refresh(app);
+    // An open Settings window shows the same policies: bring it in line.
+    let settings = SETTINGS_HWND.with(Cell::get);
+    if settings != 0 {
+        fill_settings(app, hwnd_from(settings));
+    }
+}
+
+/// Shows the modal Setup dialog for `settings` and waits until Finish setup,
+/// Later or X (or the message loop ends). The main window is disabled while
+/// it is open; the nested loop still dispatches brain and worker messages so
+/// the app keeps running. None only when the dialog cannot be created.
+fn setup_dialog(owner: HWND, settings: &Settings) -> Option<SetupClose> {
+    register_class(SETUP_CLASS, Some(setup_proc)).ok()?;
+    let (width, height) = (660, 470);
+    let (x, y) = centered(width, height);
+    let title = wide(setup::TITLE);
+    // SAFETY: a top-level window of our own class on this thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            SETUP_CLASS,
+            PCWSTR(title.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            width,
+            height,
+            Some(owner),
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    icon::apply_window_icons(hwnd);
+    let (edit, button, label) = (w!("EDIT"), w!("BUTTON"), w!("STATIC"));
+    let tab = WS_TABSTOP.0;
+    let field = tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32;
+    control(hwnd, label, setup::INTRO, 0, 0, [16, 12, 620, 50]);
+    control(
+        hwnd,
+        label,
+        &setup::summary(settings),
+        0,
+        ID_SETUP_SUMMARY,
+        [16, 68, 620, 54],
+    );
+    control(
+        hwnd,
+        button,
+        setup::DRIVE_LABEL,
+        tab | BS_AUTOCHECKBOX as u32,
+        ID_SETUP_DRIVE,
+        [16, 132, 620, 22],
+    );
+    control(hwnd, label, setup::DRIVE_ASK, 0, 0, [16, 163, 220, 20]);
+    control(hwnd, edit, "", field, ID_SETUP_DRIVE_WORD, [242, 158, 200, 24]);
+    control(
+        hwnd,
+        label,
+        "Leave unticked to keep typing drive before every Drive task (the default).",
+        0,
+        0,
+        [16, 188, 620, 20],
+    );
+    control(
+        hwnd,
+        button,
+        setup::CONFIRM_LABEL,
+        tab | BS_AUTOCHECKBOX as u32,
+        ID_SETUP_CONFIRM,
+        [16, 222, 620, 22],
+    );
+    control(hwnd, label, setup::CONFIRM_NOTE, 0, 0, [16, 248, 620, 54]);
+    control(hwnd, label, "", 0, ID_SETUP_NOTE, [16, 310, 620, 56]);
+    control(
+        hwnd,
+        button,
+        setup::SETTINGS,
+        tab | BS_PUSHBUTTON as u32,
+        ID_SETUP_SETTINGS,
+        [16, 382, 110, 30],
+    );
+    control(
+        hwnd,
+        button,
+        setup::FINISH,
+        tab | BS_DEFPUSHBUTTON as u32,
+        IDOK.0,
+        [372, 382, 140, 30],
+    );
+    control(
+        hwnd,
+        button,
+        setup::LATER,
+        tab | BS_PUSHBUTTON as u32,
+        IDCANCEL.0,
+        [524, 382, 110, 30],
+    );
+    // The form starts from the saved settings. A Drive word already
+    // remembered needs no retyping; turning it on from off needs the word.
+    set_checked(hwnd, ID_SETUP_DRIVE, settings.allow_drive);
+    set_checked(hwnd, ID_SETUP_CONFIRM, settings.confirmations);
+    set_text(hwnd, ID_SETUP_DRIVE_WORD, "");
+    enable(hwnd, ID_SETUP_DRIVE_WORD, settings.allow_drive);
+    set_text(
+        hwnd,
+        ID_SETUP_NOTE,
+        if settings.allow_drive {
+            "Drive is already allowed from an earlier Setup: leave it ticked to keep it, or untick it to ask for the typed word before every Drive task again."
+        } else {
+            ""
+        },
+    );
+    SETUP_RESULT.with(|r| *r.borrow_mut() = None);
+    SETUP_HWND.with(|c| c.set(hwnd.0 as isize));
+    // SAFETY: our own windows on this thread.
+    unsafe {
+        let _ = EnableWindow(owner, false);
+    }
+    show(hwnd);
+    if let Some(finish) = item(hwnd, IDOK.0) {
+        // SAFETY: our own control.
+        unsafe {
+            let _ = SetFocus(Some(finish));
+        }
+    }
+    let mut msg = MSG::default();
+    let result = loop {
+        if let Some(r) = SETUP_RESULT.with(|r| r.borrow_mut().take()) {
+            break Some(r);
+        }
+        // SAFETY: this thread's message loop for the dialog.
+        unsafe {
+            if freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
+                != freefall_windows::hooks::Pumped::Message
+            {
+                break None;
+            }
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    };
+    SETUP_HWND.with(|c| c.set(0));
+    // SAFETY: our own windows on this thread.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        let _ = EnableWindow(owner, true);
+        let _ = SetForegroundWindow(owner);
+    }
+    result
+}
+
+extern "system" fn setup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let low = (wparam.0 & 0xFFFF) as i32;
+    match msg {
+        WM_COMMAND => {
+            match (low, ((wparam.0 >> 16) & 0xFFFF) as u32) {
+                (ID_SETUP_DRIVE, BN_CLICKED) => {
+                    let on = checked(hwnd, ID_SETUP_DRIVE);
+                    enable(hwnd, ID_SETUP_DRIVE_WORD, on);
+                    if on {
+                        set_text(
+                            hwnd,
+                            ID_SETUP_NOTE,
+                            "Type drive in the box once, then Finish setup. Leave it unticked to keep the typed prompt before every Drive task.",
+                        );
+                        if let Some(e) = item(hwnd, ID_SETUP_DRIVE_WORD) {
+                            // SAFETY: our own control.
+                            unsafe {
+                                let _ = SetFocus(Some(e));
+                            }
+                        }
+                    } else {
+                        set_text(
+                            hwnd,
+                            ID_SETUP_NOTE,
+                            "Allow Drive is off: every Drive task and Drive Live asks you to type drive first, and Drive falls back to Dry-run after a task.",
+                        );
+                    }
+                }
+                (id, _) if id == IDOK.0 => {
+                    let before = with_app(|a| a.settings.clone()).unwrap_or_default();
+                    let form = setup::Form {
+                        allow_drive: checked(hwnd, ID_SETUP_DRIVE),
+                        confirmations: checked(hwnd, ID_SETUP_CONFIRM),
+                        typed_drive: get_text(hwnd, ID_SETUP_DRIVE_WORD),
+                    };
+                    match setup::validate(&before, &form) {
+                        Ok(()) => SETUP_RESULT.with(|r| *r.borrow_mut() = Some(SetupClose::Finish(form))),
+                        Err(e) => {
+                            set_text(hwnd, ID_SETUP_NOTE, &e);
+                            if let Some(edit) = item(hwnd, ID_SETUP_DRIVE_WORD) {
+                                // SAFETY: our own control.
+                                unsafe {
+                                    let _ = SetFocus(Some(edit));
+                                }
+                            }
+                        }
+                    }
+                }
+                (id, _) if id == IDCANCEL.0 => SETUP_RESULT.with(|r| *r.borrow_mut() = Some(SetupClose::Later)),
+                (ID_SETUP_SETTINGS, BN_CLICKED) => open_settings(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            SETUP_RESULT.with(|r| *r.borrow_mut() = Some(SetupClose::Later));
+            LRESULT(0)
+        }
+        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 

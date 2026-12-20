@@ -23,6 +23,16 @@ pub enum Brain {
 /// the "Safety confirmations" setting is off.
 pub const CONFIRMATIONS_OFF: &str = "Safety confirmations are OFF";
 
+/// The status note while Drive is selected and remembered from Setup, so
+/// the user knows why no typed-`drive` dialog appears.
+pub const DRIVE_ALLOWED: &str = "Drive (allowed - you typed drive once in Setup)";
+
+/// The status note for the selected mode: Some while Drive is selected and
+/// `allow_drive` is on, else None.
+pub fn drive_note(selected: Mode, allow_drive: bool) -> Option<&'static str> {
+    (selected == Mode::Drive && allow_drive).then_some(DRIVE_ALLOWED)
+}
+
 /// The status line.
 pub fn readiness(brain: &Brain, running: Option<Mode>) -> String {
     match (brain, running) {
@@ -142,6 +152,26 @@ mod tests {
         assert_eq!(confirmations_warning(true), None);
         let warning = confirmations_warning(false).expect("a warning while off");
         assert!(warning.starts_with("Safety confirmations are OFF"), "{warning}");
+    }
+
+    #[test]
+    fn drive_selected_with_the_remembered_opt_in_says_why_no_prompt_appears() {
+        assert_eq!(
+            drive_note(Mode::Drive, true),
+            Some("Drive (allowed - you typed drive once in Setup)")
+        );
+        assert!(
+            drive_note(Mode::Drive, true)
+                .unwrap()
+                .contains("typed drive once in Setup")
+        );
+        // Per-task prompt (the default): no note; no prompt is skipped.
+        assert_eq!(drive_note(Mode::Drive, false), None);
+        // Other modes never show the Drive note.
+        for mode in [Mode::DryRun, Mode::Background, Mode::Guide] {
+            assert_eq!(drive_note(mode, true), None, "{mode:?}");
+            assert_eq!(drive_note(mode, false), None, "{mode:?}");
+        }
     }
 
     #[test]

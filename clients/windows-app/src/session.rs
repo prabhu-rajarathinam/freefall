@@ -131,6 +131,10 @@ pub struct Request {
     /// `confirmations: false` to the brain the app started, and only that
     /// brain (see [`confirmations_field`]).
     pub confirmations: bool,
+    /// Drive remembered from Setup (`Settings::allow_drive`): the app answers
+    /// the runner's Drive question with the word `drive` itself, without the
+    /// typed-word dialog ([`mode::remembered`]). Off: every Drive run asks.
+    pub allow_drive: bool,
     /// The app's overlay window exists: the session advertises the `draw`
     /// capability and sends [`Event::Draw`] updates to the window. Off: draw
     /// lines and `ink.draw` events are no-ops.
@@ -432,10 +436,21 @@ fn run(
         enter,
         voice,
     } = prepare(a)?;
+    // The remembered Drive opt-in (typed once in Setup) answers the gate's
+    // Drive question here, with the word `drive`: the core gate still checks
+    // it and still refuses anything else; the recipients question is always
+    // asked. With the opt-in off, the dialog asks for the word every run.
+    let allow_drive = req.allow_drive;
     let gate = Gate::new(
         req.consent_file.clone(),
         false,
-        Box::new(move |q: &str| ask(Ask::of(q), q)),
+        Box::new(move |q: &str| {
+            let kind = Ask::of(q);
+            match mode::remembered(kind, allow_drive) {
+                Some(answer) => Some(answer),
+                None => ask(kind, q),
+            }
+        }),
     )
     .sharing(sharing_line(a));
     // The brain's confirmations go to the window, which shows the dialog and
@@ -576,6 +591,7 @@ mod tests {
             fake: true,
             consent_file: Some(dir.join("client-consent.json")),
             confirmations: true,
+            allow_drive: false,
             overlay: false,
             live_provider: None,
             speak: false,
@@ -1104,6 +1120,107 @@ mod tests {
             "Drive is asked first, as a typed word"
         );
         assert!(!brain.join().unwrap().0, "nothing reached the brain");
+    }
+
+    #[test]
+    fn remembered_drive_answers_the_drive_question_without_a_dialog_and_sends_drive_consent() {
+        // allow_drive on (typed once in Setup): the app answers the runner's
+        // Drive question with the word `drive`; no Drive dialog is asked, the
+        // core gate still checks the word, and drive_consent true goes out.
+        // The recipients dialog is still asked.
+        let (url, brain) = stub_brain(true);
+        let req = Request {
+            allow_drive: true,
+            ..request(&url, Mode::Drive, "drive-remembered")
+        };
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, asked) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let _running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+        let (lines, result) = finish(&rx);
+        assert_eq!(result, Ok(()), "{lines:?}");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Ask::Recipients],
+            "only the recipients dialog; the Drive word is answered from the remembered setting"
+        );
+        assert!(
+            lines.contains(&"consent: drive mode allowed for this run".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"consent: accepted for Anthropic".to_string()),
+            "the recipients dialog was still asked: {lines:?}"
+        );
+        let (connected, frames) = brain.join().unwrap();
+        assert!(connected && frames >= 1);
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn remembered_drive_applies_to_a_drive_live_session_too() {
+        let voice_pcm: &'static [u8] = &[1, 0, 2, 0];
+        let (url, got, brain) = live_stub_brain(voice_pcm);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let chunks: Vec<Vec<u8>> = vec![vec![1u8; 1440]];
+        let prepare = live_prepare(Some(mic_factory(chunks, log.clone())), None);
+        let req = Request {
+            mode: Mode::Drive,
+            allow_drive: true,
+            ..live_request(&url, "live-drive-remembered", "fake:fixture")
+        };
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, asked) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(req, prepare, ask, tx, Arc::new(|| {})).unwrap();
+        let mut lines = Vec::new();
+        let mut result: Option<Result<(), String>> = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stopped = false;
+        while result.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out; lines: {lines:?}");
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                Ok(Event::Line(l)) => {
+                    let sharing = l.starts_with("Freefall is sharing");
+                    lines.push(l);
+                    if sharing && !stopped {
+                        // The session started (past the Drive gate): the
+                        // remembered opt-in let a Drive Live start without a
+                        // typed-word dialog. Stop it.
+                        stopped = true;
+                        running.stop();
+                    }
+                }
+                Ok(Event::Live(_)) | Ok(Event::Draw(_)) => {}
+                Ok(Event::Confirm { .. }) => panic!("no confirmation in a Live test"),
+                Ok(Event::Finished { result: r, .. }) => result = Some(r),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the worker vanished: {lines:?}"),
+            }
+        }
+        assert_eq!(result.unwrap(), Ok(()), "lines: {lines:?}");
+        assert!(stopped, "the test stops Live itself");
+        assert!(
+            lines.iter().any(|l| l.starts_with("session s_1 with test")),
+            "the Drive Live session reached the brain: {lines:?}"
+        );
+        assert!(
+            lines.contains(&"consent: drive mode allowed for this run".to_string()),
+            "{lines:?}"
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Ask::Recipients],
+            "only the recipients dialog; no typed-word dialog for Drive Live"
+        );
+        assert_eq!(
+            got.lock().unwrap().live_start.as_ref(),
+            Some(&serde_json::json!({"provider": "fake:fixture", "speak": true}))
+        );
+        assert_eq!(*log.lock().unwrap(), ["open", "close"], "the microphone closed");
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+        let _ = brain.join();
     }
 
     #[test]

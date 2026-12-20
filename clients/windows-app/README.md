@@ -32,7 +32,8 @@ starting another.
 ## What it does
 
 - **Tray icon** with a menu: Show Freefall, the mode (Dry-run, Background,
-  Guide, Drive), Live (a toggle), Stop, Settings, Quit. Left click shows or hides the window.
+  Guide, Drive), Live (a toggle), Stop, Settings, Run setup again..., Quit.
+  Left click shows or hides the window.
   The tooltip carries the status. Quit always asks; a running task is stopped
   first, and the brain the app started stops with it. The tray, taskbar,
   window and dialog icons are Freefall's own (see App icon below).
@@ -64,6 +65,70 @@ starting another.
   Saving a key or changing the planner, speech-to-text, address or Python in
   Settings restarts the brain the app started.
 
+## One-time Setup
+
+The first launch after an install, and the first launch after an app version
+update, opens a modal **Freefall setup (one time)** dialog (on the UI thread,
+after the main window shows; `--tray` starts show it too). Later launches
+with the same version skip it. Nothing in the MSI changes: the app compares
+its own version (`CARGO_PKG_VERSION`) with the saved `setup_version`, and
+runs Setup when `setup_done` is false or `setup_version` is a different
+version. An older settings file without the new fields loads as "never set
+up", so it shows once after the update.
+
+- **What it shows.** A short explanation, the current planner and
+  speech-to-text (read-only; empty means the brain's own setting), and a
+  pointer to Settings... for API keys (typed keys are never shown here).
+- **Allow Drive mode** (off by default). Ticking it requires typing `drive`
+  once in its box (the core gate's rule: trimmed, any letter case, exactly
+  the word), then **Finish setup** saves `allow_drive = true`. Wrong or empty
+  text shows a message and saves nothing; leave it unticked to keep today's
+  typed `drive` prompt before every Drive task and Live start. It is never
+  enabled from voice, is not a secret and is kept in `windows-app.json` (not
+  Credential Manager). If it was already allowed from an earlier Setup, a
+  reopened Setup needs no retyping; unticking turns it off again.
+- **Ask before risky actions** (on by default), mapped to `confirmations`.
+  On: the brain asks before sends, deletes, payments, credentials and
+  unknown key presses, and quitting or closing always asks. Off: the brain
+  the app started is told `confirmations: false`, so those run without
+  asking; quitting an app or closing a window or tab and hard deny rules
+  still ask (see Consent and the Drive rule below).
+- **Buttons.** **Finish setup** validates, saves `setup_done = true` and
+  `setup_version` = this app version, restarts the brain the app started if
+  what it is given changed (or it is not running), and refreshes the window,
+  status line, tray tooltip and an open Settings window. **Later** or the
+  close button (X) saves nothing and does not mark Setup done, so it appears
+  again on the next start. **Settings...** opens the Settings window.
+- **Run setup again...** reopens the same dialog from the tray menu or the
+  Settings window; finishing it marks Setup done for this version again.
+  Allow Drive mode and Ask before risky actions can also be changed in
+  Settings directly (turning Allow Drive on there needs the same typed
+  `drive` once).
+
+## Remembered Drive consent
+
+- **`allow_drive` off (the default): unchanged.** Every Drive task and every
+  Drive Live start asks you to type `drive` in its dialog before anything
+  connects; only that typed word allows it, for that run only; after a Drive
+  run the mode falls back to Dry-run.
+- **`allow_drive` on (typed once in Setup or Settings):** Drive tasks and
+  Drive Live sessions do not show the typed `drive` dialog any more. The
+  app's question/answer layer answers the runner's Drive question with the
+  word `drive` itself, so the core gate (`Gate::allow_drive`) still receives
+  and checks it; the core gate and its tests are unchanged, and the headless
+  `freefall-windows` CLI still asks on every run. The recipients dialog is
+  still asked as before. After a Drive task or Drive Live the mode stays
+  Drive (the remembered opt-in is the consent; switch modes anytime), and
+  Drive is still never saved as the starting mode. While Drive is selected
+  the status line and tray tooltip add
+  **Drive (allowed - you typed drive once in Setup)**, the tray menu entry
+  says **Drive (allowed - typed once in Setup)**, and the mode list hint says
+  the same. Turning Allow Drive off (Settings or Run setup again) brings back
+  the per-task typed prompt at once. Voice still never enables Drive or
+  answers a dialog. On the brain side nothing changes: the brain the app
+  started accepts `drive_consent: true` as before, and a brain started by
+  hand still needs `drive_allowed = true` in its config.
+
 ## Consent and the Drive rule
 
 The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
@@ -73,15 +138,18 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   hosted safety check). Yes / No, No is the default button. The yes is kept
   per set of recipients in `~/.freefall/client-consent.json`, as for the CLI;
   a new recipient asks again.
-- **Drive, on every Drive task.** Selecting Drive in the menu only arms the
-  question. When the task starts, before anything connects, a dialog with an
-  empty text field asks you to type `drive`. Only the typed word allows it,
-  for that task only: Cancel, closing the dialog, `yes` or anything else
-  refuses and nothing reaches the brain. The answer is never kept, never
-  inferred from the selection, and never taken from speech: a transcript only
-  ever becomes task text, and voice can never select Drive. After a Drive
-  task the mode falls back to Dry-run, and Drive is never saved as the
-  starting mode.
+- **Drive, on every Drive task (unless Allow Drive was remembered in
+  Setup).** With `allow_drive` off (the default), selecting Drive in the
+  menu only arms the question. When the task starts, before anything
+  connects, a dialog with an empty text field asks you to type `drive`. Only
+  the typed word allows it, for that task only: Cancel, closing the dialog,
+  `yes` or anything else refuses and nothing reaches the brain. The answer is
+  never kept, never inferred from the selection, and never taken from speech:
+  a transcript only ever becomes task text, and voice can never select Drive.
+  After a Drive task the mode falls back to Dry-run, and Drive is never saved
+  as the starting mode. With `allow_drive` on (you typed `drive` once in
+  Setup), the dialog is skipped and Drive stays selected after the run: see
+  **Remembered Drive consent** above.
 - **Brain confirmations** (send, delete, pay, credentials, quit and close)
   show a real dialog with the brain's summary, **Yes** and **No** buttons
   (No is the default button) and the brain's countdown (`countdown_s`, 60 s
@@ -114,7 +182,11 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   (`FREEFALL_LIVE_PROVIDER`, empty for `gemini-live:gemini-live-1`; see
   **Live mode**), safety confirmations (on by default; off
   tells the brain this app started `confirmations: false`, and quit and close
-  shortcuts still ask), launch at login, spoken replies (off by default),
+  shortcuts still ask), Allow Drive mode (`allow_drive`, off by default;
+  turning it on in Settings needs the typed word `drive` once, turning it off
+  returns to the per-task prompt), the one-time Setup state (`setup_done`,
+  `setup_version`; missing in older files means Setup runs once), launch at
+  login, spoken replies (off by default),
   privacy (full screen or Private with the app's name), the hotkey, the brain
   address and an optional brain Python.
   Empty planner or speech-to-text leaves the brain's own config in charge.
@@ -151,8 +223,10 @@ thread and in the selected mode:
 
 - The button reads **Starting... release to send** while the runner shows
   its consent dialogs (recipients on first run, and the typed Drive word in
-  Drive mode), connects and sends the first frame. Voice never answers a
-  consent dialog and never selects Drive.
+  Drive mode unless Allow Drive was remembered from Setup), connects and
+  sends the first frame. Voice never answers a consent dialog (the
+  remembered `allow_drive` setting is the only thing that answers the Drive
+  question without the dialog) and never selects Drive.
 - When the runner opens the microphone and reports `Listening: speak now,
   press Enter to stop...`, the button reads **Listening... release to send**.
   It never says Listening before the microphone really opened.
@@ -311,10 +385,12 @@ playing); unmuting resumes it on the same audio sequence.
   no.
 - **Consent.** Live starts through the same worker, consent gate and session
   as any task: the recipients dialog now includes the Live model's company
-  (Google or OpenAI) before the first Live frame or microphone audio. Drive
-  still needs the typed word `drive` in its dialog on every Live start, and
-  Live never selects Drive or answers a consent question. Background still
-  needs Private mode. While Live runs, Send and push-to-talk refuse ("A task
+  (Google or OpenAI) before the first Live frame or microphone audio. In
+  Drive, a Live start needs the typed word `drive` in its dialog every time
+  unless Allow Drive was remembered from Setup (`allow_drive = true`); then
+  the app answers it as for a Drive task and Drive stays selected after Live
+  ends. Live never selects Drive or answers a consent question itself.
+  Background still needs Private mode. While Live runs, Send and push-to-talk refuse ("A task
   is running. Stop it first."); `say:` replies are not also read by the
   Windows built-in voice while Live is on.
 - **What goes over the wire.** On the open session the app sends

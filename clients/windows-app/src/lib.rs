@@ -7,7 +7,8 @@
 //!
 //! Everything that decides something is OS-neutral and tested on any OS:
 //! [`mode`] (which modes, the Drive rule), [`hotkey`], [`settings`] (and key
-//! redaction), [`credentials`], [`login`], [`status`], [`voice`], [`speech`],
+//! redaction), [`setup`] (the one-time setup), [`credentials`], [`login`],
+//! [`status`], [`voice`], [`speech`],
 //! [`stt`] (the local speech-model picker), [`icon`], [`brain`], [`session`]
 //! and the Guide ink model of [`overlay`]. The `ui` module is the Win32 window
 //! and is compiled on Windows only, as is the overlay window behind
@@ -24,6 +25,7 @@ pub mod mode;
 pub mod overlay;
 pub mod session;
 pub mod settings;
+pub mod setup;
 pub mod speech;
 pub mod status;
 pub mod stt;
