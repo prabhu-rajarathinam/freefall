@@ -21,7 +21,11 @@ use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 
-#[derive(Debug, Clone)]
+/// Answers a brain confirmation from a UI: true approves, false denies.
+/// Only a client with a screen to ask on sets one; headless clients leave it
+/// unset and keep [`ConfirmPolicy`] (Deny by default).
+pub type ConfirmAsk = Box<dyn FnMut(&ConfirmRequest) -> bool + Send>;
+
 pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.2".
     pub client_name: String,
@@ -29,6 +33,15 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// The UI's confirmation dialog. When set, it decides every
+    /// `confirm.request` (a stopped session still answers no); when unset,
+    /// `confirm` does (Deny by default).
+    pub confirm_ask: Option<ConfirmAsk>,
+    /// `confirmations` in session.create. None: not sent, the brain keeps
+    /// its own setting. false asks for no confirmations; only the brain this
+    /// client proved the owner token to honours it (without the token it is
+    /// not sent), and quit and close shortcuts still ask.
+    pub confirmations: Option<bool>,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -46,9 +59,21 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirm_ask: None,
+            confirmations: None,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
         }
+    }
+}
+
+/// `confirmations` for session.create: false only goes out with the owner
+/// proof (only the brain this client started honours it); true may be sent
+/// by anyone (it only asks for more confirmations).
+pub fn confirmations_field(requested: Option<bool>, owner_token: bool) -> Option<bool> {
+    match requested {
+        Some(false) if !owner_token => None,
+        other => other,
     }
 }
 
@@ -239,6 +264,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            confirmations: confirmations_field(self.cfg.confirmations, self.cfg.owner_token.is_some()),
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -461,7 +487,17 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                // A stopped session never approves. A UI's callback is the
+                // authority when set (it shows the dialog and answers no on
+                // its own timeout, close or lost reply); otherwise the
+                // policy does, which is Deny for every headless client.
+                let approved = if self.stopped {
+                    false
+                } else if let Some(ask) = self.cfg.confirm_ask.as_mut() {
+                    ask(r)
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -857,6 +893,23 @@ mod tests {
             .collect();
         assert_eq!(audio, [(1, vec![1, 2]), (2, vec![3, 4, 5, 6])]);
         assert!(matches!(got.last(), Some(Incoming::Text(t)) if t.contains("\"input.audio.end\"")));
+    }
+
+    #[test]
+    fn confirmations_off_goes_out_only_with_an_owner_token() {
+        assert_eq!(confirmations_field(None, false), None);
+        assert_eq!(confirmations_field(None, true), None);
+        assert_eq!(
+            confirmations_field(Some(true), false),
+            Some(true),
+            "anyone may ask for more"
+        );
+        assert_eq!(
+            confirmations_field(Some(false), false),
+            None,
+            "unverified brains keep them on"
+        );
+        assert_eq!(confirmations_field(Some(false), true), Some(false));
     }
 
     #[test]

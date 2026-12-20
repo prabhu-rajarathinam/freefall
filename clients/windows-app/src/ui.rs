@@ -5,16 +5,19 @@
 //! Plain Win32 through the `windows` crate. All state lives on the window
 //! thread ([`App`]); a task runs on its own worker thread and reports back
 //! through a channel and a posted message. The consent dialogs are shown on
-//! the worker thread, which waits for the answer.
+//! the worker thread, which waits for the answer. The brain's confirmation
+//! dialog is a topmost window on the window thread: the task waits for its
+//! answer while the app keeps pumping messages, so Stop in the window or
+//! tray still reaches the task and says no.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::consent;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{ConfirmRequest, Mode};
 use freefall_client_core::runner;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
@@ -22,6 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey,
+    VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -32,19 +36,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPoint, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, FindWindowW,
     GetCursorPos, GetDlgItem, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL,
-    IDI_APPLICATION, IDOK, IDYES, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_DEFBUTTON2,
-    MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    IDI_APPLICATION, IDNO, IDOK, IDYES, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_PARENTNOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_PARENTNOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::brain::Brain;
+use crate::confirm;
 use crate::credentials::{self, CredentialManager, Store};
 use crate::mode::{self, Ask, MODES, Source};
 use crate::session::{self, Event, Running};
@@ -62,6 +67,7 @@ const WM_SHOW_APP: u32 = WM_APP + 4;
 const MAIN_CLASS: PCWSTR = w!("FreefallWindowsApp");
 const SETTINGS_CLASS: PCWSTR = w!("FreefallWindowsAppSettings");
 const PROMPT_CLASS: PCWSTR = w!("FreefallDrivePrompt");
+const CONFIRM_CLASS: PCWSTR = w!("FreefallConfirmDialog");
 
 // The task window. Send is IDOK, so Enter in the task field sends.
 const ID_SEND: i32 = IDOK.0;
@@ -105,8 +111,13 @@ const ID_SETTINGS_NOTE: i32 = 218;
 
 const ID_PROMPT_EDIT: i32 = 301;
 
+// The brain's confirmation dialog.
+const ID_CONFIRM_SUMMARY: i32 = 401;
+const ID_CONFIRM_COUNTDOWN: i32 = 402;
+
 const TIMER_PTT: usize = 1;
 const TIMER_BRAIN: usize = 2;
+const TIMER_CONFIRM: usize = 3;
 const HOTKEY_ID: i32 = 1;
 const VK_LBUTTON: u32 = 0x01;
 // Edit-control messages (Win32_UI_Controls is not needed for three numbers).
@@ -141,6 +152,75 @@ struct App {
     speech: Speaker,
     /// Whether a speech problem was already written to the log.
     speech_noted: bool,
+    /// The brain's open confirmation dialog, if the task is waiting for an
+    /// answer. At most one at a time.
+    confirm: Option<OpenConfirm>,
+}
+
+/// A brain confirmation waiting for the user: its dialog window, when its
+/// countdown started and where the answer goes (true approves).
+struct OpenConfirm {
+    hwnd: HWND,
+    started: Instant,
+    countdown_s: f64,
+    reply: Sender<bool>,
+}
+
+impl App {
+    /// Show the brain's confirmation on the window thread. Without a dialog
+    /// window, or while another one is open, the answer is no at once.
+    fn open_confirm(&mut self, request: ConfirmRequest, reply: Sender<bool>) {
+        if self.confirm.is_some() {
+            let _ = reply.send(false);
+            return;
+        }
+        match create_confirm_dialog(&request.summary, request.countdown_s) {
+            Some(hwnd) => {
+                self.confirm = Some(OpenConfirm {
+                    hwnd,
+                    started: Instant::now(),
+                    countdown_s: request.countdown_s,
+                    reply,
+                });
+            }
+            None => {
+                let _ = reply.send(false);
+            }
+        }
+    }
+
+    /// Close the open dialog and send its answer to the waiting task.
+    fn answer_confirm(&mut self, approved: bool) {
+        let Some(open) = self.confirm.take() else { return };
+        let _ = open.reply.send(approved);
+        // SAFETY: our own dialog window on this thread.
+        unsafe {
+            let _ = KillTimer(Some(open.hwnd), TIMER_CONFIRM);
+            let _ = DestroyWindow(open.hwnd);
+        }
+    }
+
+    /// Say no and close the dialog (No, Esc, close, Stop, timeout).
+    fn deny_confirm(&mut self) {
+        self.answer_confirm(false);
+    }
+
+    /// Update the countdown line; when time is up, disable Yes and say no.
+    fn tick_confirm(&mut self) {
+        let Some((hwnd, countdown_s, elapsed)) = self
+            .confirm
+            .as_ref()
+            .map(|o| (o.hwnd, o.countdown_s, o.started.elapsed()))
+        else {
+            return;
+        };
+        let text = confirm::countdown_text(countdown_s, elapsed);
+        set_text(hwnd, ID_CONFIRM_COUNTDOWN, &text);
+        if confirm::remaining_s(countdown_s, elapsed).is_none() {
+            enable(hwnd, IDYES.0, false);
+            self.deny_confirm();
+        }
+    }
 }
 
 thread_local! {
@@ -307,6 +387,7 @@ pub fn run(options: Options) -> Result<(), String> {
             hotkey_ok: false,
             speech,
             speech_noted: false,
+            confirm: None,
         })
     });
     // SAFETY: registered once; the tray re-adds its icon when Explorer restarts.
@@ -343,12 +424,20 @@ fn pump() {
         {
             let main = with_app(|a| a.hwnd);
             let settings = SETTINGS_HWND.with(Cell::get);
+            let confirm = with_app(|a| a.confirm.as_ref().map(|c| c.hwnd.0 as isize)).flatten();
             if let Some(main) = main
                 && IsDialogMessageW(main, &msg).as_bool()
             {
                 continue;
             }
             if settings != 0 && IsDialogMessageW(hwnd_from(settings), &msg).as_bool() {
+                continue;
+            }
+            // Tab, Enter (the default button, No) and Esc in the confirm dialog.
+            if let Some(confirm) = confirm
+                && confirm != 0
+                && IsDialogMessageW(hwnd_from(confirm), &msg).as_bool()
+            {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -686,6 +775,7 @@ fn request(app: &App, kind: session::RequestKind, text: String) -> session::Requ
         seconds: app.settings.task_seconds,
         fake: app.options.fake,
         consent_file: consent::default_path(),
+        confirmations: app.settings.confirmations,
     }
 }
 
@@ -774,7 +864,11 @@ fn on_worker(app: &mut App) {
                 }
                 log(app, &line);
             }
+            Event::Confirm { request, reply } => app.open_confirm(request, reply),
             Event::Finished { mode: m, result } => {
+                // A dialog still open when the task is over (the worker's own
+                // countdown ran out, or Stop) says no and closes.
+                app.deny_confirm();
                 app.running = None;
                 app.mode = mode::after_run(m);
                 let ours = app.brain.as_ref().is_some_and(|b| b.owner_token.is_some());
@@ -843,6 +937,9 @@ fn select_mode(app: &mut App, requested: Mode) {
 }
 
 fn stop(app: &mut App) {
+    // Stop during a confirmation says no at once, so the waiting task goes on
+    // and sees the stop instead of sitting until the countdown runs out.
+    app.deny_confirm();
     if let Some(r) = &app.running {
         // Running::stop also signals the spoken task's Enter wait, so the
         // worker never stays blocked when the button is still held.
@@ -946,7 +1043,13 @@ fn quit(hwnd: HWND) {
     ) {
         return;
     }
-    let running = with_app(|a| a.running.take()).flatten();
+    // A confirmation still open says no and closes, so the worker is never
+    // left waiting for an answer while quit waits for it.
+    let running = with_app(|a| {
+        a.deny_confirm();
+        a.running.take()
+    })
+    .flatten();
     if let Some(r) = running {
         r.stop_and_wait(Duration::from_secs(5));
     }
@@ -1436,7 +1539,7 @@ fn save_settings(hwnd: HWND) {
         let confirm = if s.confirmations {
             ""
         } else {
-            " Confirmations stay on for now: this app denies every confirmation until it has its own confirm dialog."
+            " Quitting an app or closing a window still asks."
         };
         note(&format!("Saved.{confirm}"));
     } else {
@@ -1578,6 +1681,117 @@ extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_CLOSE => {
             answer((false, String::new()));
+            LRESULT(0)
+        }
+        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// --------------------------------------------------------- confirm dialog
+
+/// The brain's confirmation dialog on the window thread: the brain's
+/// summary, Yes and No buttons (No is the default button) and a countdown
+/// line. Closing it or Esc is No; the timer says No when the countdown runs
+/// out. It is a topmost window the app's message loop keeps pumping, so Stop
+/// in the window or tray still reaches the task (see [`App::deny_confirm`]).
+fn create_confirm_dialog(summary: &str, countdown_s: f64) -> Option<HWND> {
+    register_class(CONFIRM_CLASS, Some(confirm_proc)).ok()?;
+    // SAFETY: a top-level window of our own class on the window thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            CONFIRM_CLASS,
+            w!("Freefall: confirm this action?"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            320,
+            220,
+            520,
+            250,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    let label = format!("The brain wants to:\n\n{}", summary.trim());
+    control(hwnd, w!("STATIC"), &label, 0, ID_CONFIRM_SUMMARY, [14, 12, 480, 100]);
+    let countdown = confirm::countdown_text(countdown_s, Duration::ZERO);
+    control(
+        hwnd,
+        w!("STATIC"),
+        &countdown,
+        0,
+        ID_CONFIRM_COUNTDOWN,
+        [14, 118, 480, 22],
+    );
+    control(
+        hwnd,
+        w!("BUTTON"),
+        "Yes",
+        WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+        IDYES.0,
+        [288, 160, 100, 30],
+    );
+    control(
+        hwnd,
+        w!("BUTTON"),
+        "No",
+        WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+        IDNO.0,
+        [396, 160, 100, 30],
+    );
+    show(hwnd);
+    if let Some(no) = item(hwnd, IDNO.0) {
+        // SAFETY: our own control.
+        unsafe {
+            let _ = SetFocus(Some(no));
+        }
+    }
+    // SAFETY: a timer on our own dialog window.
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_CONFIRM, 100, None);
+    }
+    Some(hwnd)
+}
+
+/// The answer from the dialog window: only Yes approves; No, Cancel, Esc and
+/// closing the window are No. A window not tracked any more is just closed.
+fn answer_confirm_window(hwnd: HWND, approved: bool) {
+    with_app(|app| {
+        if app.confirm.as_ref().is_some_and(|c| c.hwnd == hwnd) {
+            app.answer_confirm(approved);
+        } else {
+            // SAFETY: our own dialog window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    });
+}
+
+extern "system" fn confirm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let low = (wparam.0 & 0xFFFF) as i32;
+    match msg {
+        WM_COMMAND => {
+            if low == IDYES.0 {
+                answer_confirm_window(hwnd, true);
+            } else if low == IDNO.0 || low == IDCANCEL.0 {
+                answer_confirm_window(hwnd, false);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            answer_confirm_window(hwnd, false);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 as u32 == VK_ESCAPE.0 as u32 => {
+            answer_confirm_window(hwnd, false);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_CONFIRM => {
+            with_app(|app| app.tick_confirm());
             LRESULT(0)
         }
         // SAFETY: default handling for everything else.

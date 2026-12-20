@@ -155,6 +155,10 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // Opened only for --voice, after the recipients yes, until Enter.
         mic: Some(Box::new(win::audio::start)),
         enter: runner::terminal_enter(),
+        // Headless CLI: no confirm dialog, every confirmation denied; the
+        // brain keeps its own confirmations setting.
+        confirm: None,
+        confirmations: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -168,6 +172,8 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         owner_token,
         mic: None,
         enter: None,
+        confirm: None,
+        confirmations: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

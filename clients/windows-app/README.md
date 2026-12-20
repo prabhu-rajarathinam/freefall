@@ -81,17 +81,30 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
   task the mode falls back to Dry-run, and Drive is never saved as the
   starting mode.
 - **Brain confirmations** (send, delete, pay, credentials, quit and close)
-  are denied, as by every client without a confirm dialog (the core client's
-  default). The app has no confirm dialog yet.
+  show a real dialog with the brain's summary, **Yes** and **No** buttons
+  (No is the default button) and the brain's countdown (`countdown_s`, 60 s
+  from the brain). Only Yes approves: No, Esc, closing the dialog, Stop in the
+  window or tray, or no answer before the countdown runs out all answer no.
+  The task waits while the dialog is open and the app keeps running, so Stop
+  and Quit stay reachable. Without a dialog window (or if the task ends
+  first) the answer is no at once. With **Safety confirmations** off in
+  Settings, the app sends `confirmations: false` in `session.create` only to
+  the brain it started (the one that proved the owner token): the brain then
+  skips the other confirmations, while quitting an app or closing a window or
+  tab still asks through the same dialog. A brain the app did not start keeps
+  its own setting (confirmations stay on). The dialog's logic is
+  `src/confirm.rs`; the window is in `src/ui.rs`.
 - Background mode acts on one app, so it needs Private mode (Settings).
 
 ## Keys and settings
 
 - Settings live in `%APPDATA%\Freefall\windows-app.json`: the planner
   (`provider:model`, given to the brain as `FREEFALL_PROVIDER`),
-  speech-to-text (`FREEFALL_STT`), safety confirmations, launch at login,
-  spoken replies (off by default), privacy (full screen or Private with the
-  app's name), the hotkey, the brain address and an optional brain Python.
+  speech-to-text (`FREEFALL_STT`), safety confirmations (on by default; off
+  tells the brain this app started `confirmations: false`, and quit and close
+  shortcuts still ask), launch at login, spoken replies (off by default),
+  privacy (full screen or Private with the app's name), the hotkey, the brain
+  address and an optional brain Python.
   Empty planner or speech-to-text leaves the brain's own config in charge.
   The file never holds a key.
 - **API keys** are typed into a password field and kept in **Windows
@@ -150,7 +163,10 @@ Settings > Privacy & security > Microphone.
 
 ## Spoken replies
 
-Off by default. With **Speak replies** ticked in Settings, every `say:`
+Off by default. Replies stream: the runner hands each `say:` line to the app
+the moment the brain sends it, so the reply area shows it while the task is
+still running and each reply is printed once, in arrival order (results and
+log lines follow). With **Speak replies** ticked in Settings, every `say:`
 reply from the brain is read aloud as it arrives by the Windows built-in
 voices (`System.Speech` over SAPI, no key and no network) through a hidden
 PowerShell child: no console window appears, and the reply's text goes to
@@ -216,13 +232,8 @@ do not feed it, the app does not yet advertise the `draw` capability or send
 
 - Live mode. Spoken replies use the Windows built-in voice only: there is no
   cloud voice and no Settings voice picker.
-- Interim status: replies (`say:`) and results show when a task ends (the
-  shared runner reports them then); streaming the brain's interim text needs
-  a runner hook.
-- A confirm dialog for brain confirmations (deny by default, a timeout means
-  no, quit and close always ask), and sending `confirmations: false` to a
-  brain the app started when the user turns them off. Today the setting is
-  kept but every confirmation is denied.
+- Command results and log lines show when a task ends (the shared runner
+  reports them then); replies (`say:`) stream as they arrive.
 - Follow-up turns in one session (each Send is one session, as the CLI's
   `--text`), task history, wiring the on-screen overlay for Guide mode into
   the task session and window (the overlay module itself is built; see

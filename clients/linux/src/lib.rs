@@ -160,6 +160,10 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // No microphone backend: --voice is refused before this.
         mic: None,
         enter: None,
+        // Headless CLI: no dialog, every confirmation denied; the brain keeps
+        // its own confirmations setting.
+        confirm: None,
+        confirmations: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

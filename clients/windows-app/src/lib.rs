@@ -13,6 +13,7 @@
 //! overlay window behind [`overlay::Overlay`].
 
 pub mod brain;
+pub mod confirm;
 pub mod credentials;
 pub mod hotkey;
 pub mod login;

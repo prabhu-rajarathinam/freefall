@@ -22,4 +22,4 @@ pub mod session;
 pub mod transport;
 pub mod voice;
 
-pub use session::{Client, ClientConfig};
+pub use session::{Client, ClientConfig, ConfirmAsk};

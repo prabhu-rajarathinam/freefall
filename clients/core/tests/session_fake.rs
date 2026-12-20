@@ -208,6 +208,116 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
     assert!(h.ax_reads.borrow().is_empty());
 }
 
+fn session_with(cfg: ClientConfig) -> (Client<MemTransport>, Brain) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let _create = brain.expect("session.create");
+    (c, brain)
+}
+
+#[test]
+fn a_ui_callback_decides_confirmations_and_only_yes_approves() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for approve in [true, false] {
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        cfg.confirm_ask = Some(Box::new(move |r| {
+            assert_eq!(r.confirm_id, "k1");
+            assert_eq!(r.summary, "press return (send)");
+            assert_eq!(r.countdown_s, 60.0);
+            count.fetch_add(1, Ordering::SeqCst);
+            approve
+        }));
+        assert_eq!(cfg.confirm, ConfirmPolicy::Deny, "the policy alone would deny");
+        let (mut c, mut brain) = session_with(cfg);
+        brain.say(
+            ev::CONFIRM_REQUEST,
+            json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(
+            brain.expect(ev::CONFIRM_REPLY),
+            json!({"confirm_id": "k1", "approved": approve})
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the callback was asked once");
+    }
+}
+
+#[test]
+fn a_callback_that_gets_no_answer_or_denies_sends_denied() {
+    use std::sync::mpsc::{Receiver, channel};
+    let (tx, rx): (_, Receiver<bool>) = channel();
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    // The UI's reply never arrives (dropped sender): no answer is no.
+    cfg.confirm_ask = Some(Box::new(move |_| {
+        rx.recv_timeout(Duration::from_millis(30)).unwrap_or(false)
+    }));
+    let (mut c, mut brain) = session_with(cfg);
+    drop(tx);
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "k2", "summary": "delete the file", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+}
+
+#[test]
+fn a_stopped_session_denies_confirmations_without_asking() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.confirm_ask = Some(Box::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    let (mut c, mut brain) = session_with(cfg);
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "k3", "summary": "send the message", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    brain.expect(ev::INPUT_NACK);
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "k3", "approved": false})
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "a stopped session asks no one");
+}
+
+#[test]
+fn confirmations_off_is_not_sent_by_an_unverified_client() {
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.confirmations = Some(false);
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(create.get("confirmations").is_none(), "{create}");
+}
+
 #[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);

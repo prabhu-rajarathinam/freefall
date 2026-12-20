@@ -31,7 +31,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 use crate::voice;
 
@@ -210,6 +210,14 @@ pub struct RunHooks {
     /// Blocks until the user presses Enter. None: stdin is not a terminal,
     /// and `--voice` is refused before connecting.
     pub enter: Option<WaitEnter>,
+    /// Shows a brain confirmation and returns the user's answer. None (the
+    /// CLI and every headless run): the core client's policy decides, which
+    /// is Deny.
+    pub confirm: Option<ConfirmAsk>,
+    /// `confirmations` in session.create. None: not sent. The app sends
+    /// Some(false) when the user turned safety confirmations off, only for
+    /// the brain it started (which proved the owner token).
+    pub confirmations: Option<bool>,
 }
 
 /// A microphone recording: 24 kHz PCM16 mono chunks (`voice::CHUNK_BYTES`
@@ -253,6 +261,8 @@ impl RunHooks {
             owner_token: None,
             mic: None,
             enter: None,
+            confirm: None,
+            confirmations: None,
         }
     }
 }
@@ -302,6 +312,7 @@ fn record<T: Transport>(
     c: &mut Client<T>,
     start: MicStart,
     enter: WaitEnter,
+    printed_says: &mut usize,
     output: &mut impl FnMut(String),
 ) -> Result<usize, String> {
     let rec = start()?;
@@ -332,6 +343,7 @@ fn record<T: Transport>(
                 return Ok(());
             }
             c.pump(Duration::from_millis(20))?;
+            print_new_says(c, printed_says, output);
         }
     };
     let recorded = live();
@@ -382,6 +394,8 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
+    cfg.confirmations = hooks.confirmations;
+    cfg.confirm_ask = hooks.confirm.take();
     cfg.mode = a.mode;
     // Drive is a Windows client mode for now: the shared runner keeps the
     // Linux client on dry-run, background and guide.
@@ -464,13 +478,16 @@ pub fn run_with_output(
         output("first capture sent no frame".into());
     }
     let voice = !matches!(request, Request::Text(_));
+    // Replies already printed as they arrived; the rest (if any came in
+    // outside the task loop) are printed once below, in arrival order.
+    let mut printed_says = 0usize;
     let audio = match request {
         Request::Text(text) => {
             c.send_text(&text)?;
             None
         }
         Request::Audio(chunks) => Some(send_audio(&mut c, &chunks)?),
-        Request::Mic(start, enter) => Some(record(&mut c, start, enter, &mut output)?),
+        Request::Mic(start, enter) => Some(record(&mut c, start, enter, &mut printed_says, &mut output)?),
     };
     if let Some(bytes) = audio
         && !c.stopped()
@@ -483,12 +500,21 @@ pub fn run_with_output(
         &mut c,
         Duration::from_secs(a.seconds),
         || start.elapsed(),
-        |title| {
-            // The brain names the task after what it heard.
-            if voice && !heard {
-                heard = true;
-                output(format!("heard: {title}"));
+        |event| match event {
+            BrainEvent::TaskUpdated(t) => {
+                // The brain names the task after what it heard.
+                if voice && !heard && !t.title.trim().is_empty() {
+                    heard = true;
+                    output(format!("heard: {}", t.title));
+                }
             }
+            // Stream each reply the moment it arrives, so the app can show
+            // and speak it while the task still runs; printed exactly once.
+            BrainEvent::Say(s) => {
+                printed_says += 1;
+                output(format!("say: {}", s.text));
+            }
+            _ => {}
         },
     );
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -502,9 +528,7 @@ pub fn run_with_output(
             r.error.as_deref().unwrap_or_default()
         ));
     }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
+    print_new_says(&c, &mut printed_says, &mut output);
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
     }
@@ -570,17 +594,25 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
+/// Print every `say: <text>` reply not printed yet, in arrival order.
+fn print_new_says<T: Transport>(c: &Client<T>, printed: &mut usize, output: &mut impl FnMut(String)) {
+    for s in c.said.iter().skip(*printed) {
+        output(format!("say: {s}"));
+    }
+    *printed = c.said.len();
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
 /// huge `--seconds` never overflows an `Instant`.
-/// `title` gets every non-empty task title (for a spoken request, the
-/// transcript).
+/// `on_event` gets every brain event as it is handled (task titles for a
+/// spoken request, replies to stream).
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
-    mut title: impl FnMut(&str),
+    mut on_event: impl FnMut(&BrainEvent),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -593,20 +625,18 @@ fn wait_for_task<T: Transport>(
             return Ok(());
         }
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        if let Some(event) = &event {
+            on_event(event);
+        }
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => {
-                if !t.title.trim().is_empty() {
-                    title(&t.title);
-                }
-                match t.state.as_str() {
-                    "done" => return Ok(()),
-                    "stopped" => return Err("task stopped".into()),
-                    _ => {}
-                }
-            }
+            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
+                "done" => return Ok(()),
+                "stopped" => return Err("task stopped".into()),
+                _ => {}
+            },
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -919,6 +949,202 @@ mod tests {
             got
         });
         (url, handle)
+    }
+
+    /// What [`scripted_brain`] received and when it ended the task.
+    struct Scripted {
+        connected: bool,
+        creates: Vec<serde_json::Value>,
+        confirm_replies: Vec<serde_json::Value>,
+        done_at: Option<Instant>,
+    }
+
+    /// A WebSocket brain on loopback: answers `session.created`; after the
+    /// request it sends `confirm.request` (when `confirm` is Some, with that
+    /// `countdown_s`) and waits for `confirm.reply`, then sends each of
+    /// `says` and, after `hold`, ends the task. `done_at` records when the
+    /// done event went out.
+    fn scripted_brain(
+        confirm: Option<f64>,
+        says: &'static [&'static str],
+        hold: Duration,
+    ) -> (String, std::thread::JoinHandle<Scripted>) {
+        use crate::protocol::{encode, ev};
+        use serde_json::{Value, json};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut got = Scripted {
+                connected: false,
+                creates: Vec::new(),
+                confirm_replies: Vec::new(),
+                done_at: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return got,
+                }
+            };
+            got.connected = true;
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut seq = 0u64;
+            let mut waiting_confirm = false;
+            let finish = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, seq: &mut u64| {
+                *seq += 1;
+                let task = json!({"task_id": 1, "state": "done", "title": "t"});
+                ws.send(Message::text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, *seq, &task)))
+                    .unwrap();
+            };
+            while let Ok(msg) = ws.read() {
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let kind = v["type"].as_str().unwrap_or_default().to_string();
+                if kind == ev::SESSION_CREATE {
+                    got.creates.push(v["data"].clone());
+                    seq += 1;
+                    let created = json!({"session": "s_1", "brain": "test",
+                        "provider": "anthropic:claude-sonnet-5", "decider": "local", "stt": "off"});
+                    ws.send(Message::text(encode(
+                        ev::SESSION_CREATED,
+                        Some("s_1"),
+                        0.0,
+                        seq,
+                        &created,
+                    )))
+                    .unwrap();
+                } else if kind == ev::INPUT_TEXT_APPEND && confirm.is_some() {
+                    waiting_confirm = true;
+                    seq += 1;
+                    let req = json!({"confirm_id": "k1", "cmd_id": "c1",
+                        "summary": "press return (send)", "countdown_s": confirm.unwrap()});
+                    ws.send(Message::text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.5, seq, &req)))
+                        .unwrap();
+                } else if kind == ev::CONFIRM_REPLY && waiting_confirm {
+                    got.confirm_replies.push(v["data"].clone());
+                    waiting_confirm = false;
+                    for say in says {
+                        seq += 1;
+                        let s = json!({"text": say});
+                        ws.send(Message::text(encode(ev::SAY, Some("s_1"), 0.6, seq, &s)))
+                            .unwrap();
+                    }
+                    if !hold.is_zero() {
+                        std::thread::sleep(hold);
+                    }
+                    finish(&mut ws, &mut seq);
+                    got.done_at = Some(Instant::now());
+                } else if kind == ev::INPUT_TEXT_APPEND {
+                    for say in says {
+                        seq += 1;
+                        let s = json!({"text": say});
+                        ws.send(Message::text(encode(ev::SAY, Some("s_1"), 0.6, seq, &s)))
+                            .unwrap();
+                    }
+                    if !hold.is_zero() {
+                        std::thread::sleep(hold);
+                    }
+                    finish(&mut ws, &mut seq);
+                    got.done_at = Some(Instant::now());
+                }
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn a_ui_confirm_callback_decides_and_no_answer_is_denied() {
+        let run = |hooks: RunHooks| -> (Vec<String>, Scripted) {
+            let (url, brain) = scripted_brain(Some(60.0), &[], Duration::ZERO);
+            let a = parse_args(&s(&["--fake", "--brain", &url, "--text", "hi", "--seconds", "5"])).unwrap();
+            let mut out = Vec::new();
+            run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+            (out, brain.join().unwrap())
+        };
+        // Headless (no callback): denied as before.
+        let (_, got) = run(RunHooks::fake());
+        assert_eq!(
+            got.confirm_replies,
+            [serde_json::json!({"confirm_id": "k1", "approved": false})]
+        );
+        // The UI callback says yes or no; the approval is its answer.
+        for approve in [true, false] {
+            let mut hooks = RunHooks::fake();
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = asked.clone();
+            hooks.confirm = Some(Box::new(move |r| {
+                assert_eq!(r.confirm_id, "k1");
+                assert_eq!(r.summary, "press return (send)");
+                assert_eq!(r.countdown_s, 60.0);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                approve
+            }));
+            let (out, got) = run(hooks);
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                got.confirm_replies,
+                [serde_json::json!({"confirm_id": "k1", "approved": approve})],
+                "{out:?}"
+            );
+        }
+        // No answer (the UI's reply channel is dropped or times out): denied.
+        let mut hooks = RunHooks::fake();
+        let (tx, rx) = mpsc::channel::<bool>();
+        hooks.confirm = Some(Box::new(move |_| {
+            rx.recv_timeout(Duration::from_millis(40)).unwrap_or(false)
+        }));
+        drop(tx);
+        let (out, got) = run(hooks);
+        assert_eq!(
+            got.confirm_replies,
+            [serde_json::json!({"confirm_id": "k1", "approved": false})],
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn replies_stream_once_as_they_arrive_before_the_task_ends() {
+        let (url, brain) = scripted_brain(None, &["First reply.", "Second reply."], Duration::from_millis(150));
+        let a = parse_args(&s(&["--fake", "--brain", &url, "--text", "hi", "--seconds", "5"])).unwrap();
+        let mut out = Vec::new();
+        let mut seen_at: Vec<Instant> = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |l| {
+            if l.starts_with("say: ") {
+                seen_at.push(Instant::now());
+            }
+            out.push(l);
+        })
+        .unwrap();
+        let got = brain.join().unwrap();
+        let says: Vec<&String> = out.iter().filter(|l| l.starts_with("say: ")).collect();
+        assert_eq!(
+            says,
+            ["say: First reply.", "say: Second reply."],
+            "each reply once, in arrival order: {out:?}"
+        );
+        assert_eq!(seen_at.len(), 2, "printed as they arrived, not again at the end");
+        let done = got.done_at.expect("the task ended");
+        assert!(
+            seen_at.iter().all(|t| *t < done),
+            "both replies reached the output before the task ended: {seen_at:?} vs {done:?}"
+        );
+        let last_say = out.iter().rposition(|l| l.starts_with("say: ")).unwrap();
+        assert!(
+            out.iter().skip(last_say + 1).all(|l| !l.starts_with("say: ")),
+            "no reply is printed twice: {out:?}"
+        );
     }
 
     fn anthropic_brain() -> serde_json::Value {

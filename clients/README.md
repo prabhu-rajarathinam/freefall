@@ -63,9 +63,9 @@ pending. Windows is a preview; report differences on your setup.
 | Typed tasks | Ships | Desktop app; `freefall-windows --text`; `freefall.cmd` (dry-run) |
 | Modes: dry-run, guide, background, drive | Ships | `freefall-windows --mode`; Drive asks you to type `drive` first, on every run |
 | Voice input (push to talk) | Ships | Desktop app push-to-talk button and hold-to-talk hotkey (no speech-to-text named by default: set `FREEFALL_STT` or `stt` for the brain it starts); `freefall-windows --voice` (microphone) or `--voice-file` |
-| Confirm dialog for risky actions | Pending | Every confirmation is denied until the desktop app has its own confirm dialog |
+| Confirm dialog for risky actions | Ships | Desktop app `freefall-windows-app`: the brain's summary, Yes/No (No default) and its countdown; No, Esc, close, Stop or running out answer no; quit and close shortcuts always ask; Settings > Safety confirmations off sends `confirmations: false` only to the brain the app started. The CLI still denies every confirmation |
 | Overlay companion (on-screen pointer and drawings) | Partly | Ink model (mapping, clipping, lifetimes, `ink.draw` and draw-line parsers) and click-through layered overlay window in `freefall-windows-app`'s `overlay` module; not wired into the task session or UI yet, no companion pointer or text cards |
-| Spoken replies | Ships in the desktop app | Settings > Speak replies (off by default): Windows built-in voices (`System.Speech`), `say:` replies only; Stop or the push-to-talk button/hotkey silences it |
+| Spoken replies | Ships in the desktop app | Settings > Speak replies (off by default): Windows built-in voices (`System.Speech`), `say:` replies only, streamed and shown as each reply arrives (results and log lines follow); Stop or the push-to-talk button/hotkey silences it |
 | Live mode | Pending | |
 | Local speech models (picker in the app) | Pending | |
 | Signed app | Pending | The MSI and both programs are not code-signed yet; the bundled Python is |

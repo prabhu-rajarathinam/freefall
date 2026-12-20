@@ -4,10 +4,13 @@
 //! The run is the CLI's (`runner::run_with_output`), on a worker thread: the
 //! same arguments and checks, the same consent gate before the first frame
 //! (its questions shown as dialogs by the window), the same session with the
-//! Windows backends, and confirmations from the brain denied (the core
-//! client's default; the app has no confirm dialog yet). Stop in the window
-//! or the tray is Esc twice: the session stops everything and lets go of
-//! anything it holds.
+//! Windows backends. Brain confirmations come to the window as
+//! [`Event::Confirm`]; it shows the dialog and answers, and no answer before
+//! the brain's countdown runs out (or a lost reply) is no. When the user
+//! turned safety confirmations off, the owner-started brain is told
+//! `confirmations: false`; an unverified brain keeps them on. Stop in the
+//! window or the tray is Esc twice: the session stops everything and lets go
+//! of anything it holds.
 //!
 //! A spoken task adds two hooks the window drives: the microphone
 //! (`freefall_windows::win::audio::start` on Windows, after the recipients
@@ -18,7 +21,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,18 +29,26 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::Backends;
 use freefall_client_core::consent::Gate;
 use freefall_client_core::privacy::TargetBinding;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{ConfirmRequest, Mode};
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, MicStart, RunHooks, WaitEnter};
-use freefall_client_core::session::UserMonitor;
+use freefall_client_core::session::{ConfirmAsk, UserMonitor};
 use freefall_client_core::{fakes, safety::UserEvent};
 
+use crate::confirm;
 use crate::mode::{self, Ask};
 
 /// What the worker reports to the window.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum Event {
     /// A line of the run: consent, sharing, results, replies, log.
     Line(String),
+    /// The brain asks the user to confirm an action. The window shows it and
+    /// answers through `reply`: true approves, false denies. No answer before
+    /// the countdown, a closed dialog or a dropped `reply` all deny.
+    Confirm {
+        request: ConfirmRequest,
+        reply: Sender<bool>,
+    },
     /// The run ended: Ok, or why not.
     Finished { mode: Mode, result: Result<(), String> },
 }
@@ -94,6 +105,18 @@ pub struct Request {
     pub fake: bool,
     /// Where accepted recipients are kept (`~/.freefall/client-consent.json`).
     pub consent_file: Option<PathBuf>,
+    /// The user's "Safety confirmations" setting. Off sends
+    /// `confirmations: false` to the brain the app started, and only that
+    /// brain (see [`confirmations_field`]).
+    pub confirmations: bool,
+}
+
+/// `confirmations` for session.create: false only when the user turned
+/// safety confirmations off and the brain is the app's own (it proved the
+/// owner token, so only it honours false). An unverified brain keeps them
+/// on, so nothing is sent for it. Quit and close shortcuts always ask.
+pub fn confirmations_field(setting: bool, owner_started: bool) -> Option<bool> {
+    (!setting && owner_started).then_some(false)
 }
 
 /// The CLI's arguments for `req`, checked by the CLI's own parser. A spoken
@@ -315,7 +338,7 @@ fn run(
     mut ask: AskFn,
     stop: Arc<AtomicBool>,
     release: Release,
-    send: &(impl Fn(Event) + Clone + 'static),
+    send: &(impl Fn(Event) + Clone + Send + 'static),
 ) -> Result<(), String> {
     let Prepared {
         backends,
@@ -330,6 +353,23 @@ fn run(
         Box::new(move |q: &str| ask(Ask::of(q), q)),
     )
     .sharing(sharing_line(a));
+    // The brain's confirmations go to the window, which shows the dialog and
+    // answers on `reply`. As in the dialog itself: no answer before the
+    // countdown, a dropped reply or a zero countdown all mean no.
+    let confirm_send = send.clone();
+    let ask_confirm: ConfirmAsk = Box::new(move |r: &ConfirmRequest| {
+        let wait = confirm::timeout_s(r.countdown_s);
+        if wait.is_zero() {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        confirm_send(Event::Confirm {
+            request: r.clone(),
+            reply: tx,
+        });
+        rx.recv_timeout(wait).unwrap_or(false)
+    });
+    let confirmations = confirmations_field(req.confirmations, req.owner_token.is_some());
     let hooks = RunHooks {
         target,
         user_events: stoppable(monitor, stop, send.clone()),
@@ -339,6 +379,8 @@ fn run(
         // Release to send: the window signals it on release, and Stop
         // signals it too so the worker never waits forever.
         enter: Some(enter.unwrap_or_else(|| Box::new(move || release.wait()))),
+        confirm: Some(ask_confirm),
+        confirmations,
     };
     runner::run_with_output(freefall_windows::CLIENT_NAME, a, backends, hooks, |line| {
         send(Event::Line(line))
@@ -394,6 +436,7 @@ mod tests {
             seconds: 20,
             fake: true,
             consent_file: Some(dir.join("client-consent.json")),
+            confirmations: true,
         }
     }
 
@@ -576,6 +619,201 @@ mod tests {
         (url, handle)
     }
 
+    /// What [`confirm_brain`] received.
+    #[derive(Default)]
+    struct ConfirmGot {
+        creates: Vec<serde_json::Value>,
+        replies: Vec<serde_json::Value>,
+    }
+
+    /// A WebSocket brain on loopback: answers `session.created` (with the
+    /// owner proof when `owner` is given); after the typed request sends
+    /// `confirm.request` (when `confirm_s` is Some) and waits for
+    /// `confirm.reply`, then ends the task.
+    fn confirm_brain(owner: Option<String>, confirm_s: Option<f64>) -> (String, JoinHandle<ConfirmGot>) {
+        use freefall_client_core::protocol::{encode, ev};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut got = ConfirmGot::default();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return got,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let done = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>| {
+                let task = serde_json::json!({"task_id": 1, "state": "done", "title": "t"});
+                let reply = encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 3, &task);
+                ws.send(Message::text(reply)).unwrap();
+            };
+            while let Ok(msg) = ws.read() {
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let kind = v["type"].as_str().unwrap_or_default().to_string();
+                if kind == ev::SESSION_CREATE {
+                    let data = v["data"].clone();
+                    got.creates.push(data.clone());
+                    let mut created = serde_json::json!({"session": "s_1", "brain": "test",
+                        "provider": "anthropic:claude-sonnet-5", "decider": "local", "stt": "off"});
+                    if let Some(token) = &owner {
+                        let nonce = data["owner_nonce"].as_str().expect("owner nonce");
+                        let proof =
+                            freefall_client_core::owner::proof(token, freefall_client_core::owner::Role::Brain, nonce);
+                        created["owner_proof"] = proof.into();
+                    }
+                    let reply = encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created);
+                    ws.send(Message::text(reply)).unwrap();
+                } else if kind == ev::INPUT_TEXT_APPEND {
+                    if let Some(countdown_s) = confirm_s {
+                        let req = serde_json::json!({"confirm_id": "k1", "cmd_id": "c1",
+                            "summary": "press return (send)", "countdown_s": countdown_s});
+                        let reply = encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.5, 2, &req);
+                        ws.send(Message::text(reply)).unwrap();
+                    } else {
+                        done(&mut ws);
+                    }
+                } else if kind == ev::CONFIRM_REPLY {
+                    got.replies.push(v["data"].clone());
+                    done(&mut ws);
+                }
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn a_brain_confirmation_goes_to_the_window_and_its_answer_goes_back() {
+        for (answer, approved) in [(true, true), (false, false)] {
+            let (url, brain) = confirm_brain(None, Some(5.0));
+            let req = request(&url, Mode::DryRun, if approved { "confirm-yes" } else { "confirm-no" });
+            let consent = req.consent_file.clone().unwrap();
+            let (ask, _) = asker(vec![Some("y")]);
+            let (tx, rx) = channel();
+            let running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+            let mut lines = Vec::new();
+            let reply = loop {
+                match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Event::Line(l) => lines.push(l),
+                    Event::Confirm { request, reply } => {
+                        assert_eq!(request.confirm_id, "k1");
+                        assert_eq!(request.summary, "press return (send)");
+                        assert_eq!(request.countdown_s, 5.0);
+                        break reply;
+                    }
+                    e => panic!("ended before the confirmation: {e:?} {lines:?}"),
+                }
+            };
+            reply.send(answer).unwrap();
+            let (rest, result) = finish(&rx);
+            lines.extend(rest);
+            assert_eq!(result, Ok(()), "{lines:?}");
+            let got = brain.join().unwrap();
+            assert_eq!(
+                got.replies,
+                [serde_json::json!({"confirm_id": "k1", "approved": approved})],
+                "{lines:?}"
+            );
+            assert!(running.stop_and_wait(Duration::from_secs(5)));
+            let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn no_answer_to_a_confirmation_within_the_countdown_is_no() {
+        let (url, brain) = confirm_brain(None, Some(0.1));
+        let req = request(&url, Mode::DryRun, "confirm-timeout");
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+        let reply = loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Line(_) => {}
+                Event::Confirm { reply, .. } => break reply,
+                e => panic!("ended before the confirmation: {e:?}"),
+            }
+        };
+        // The window closed or was dropped without an answer: no.
+        drop(reply);
+        let (lines, result) = finish(&rx);
+        assert_eq!(result, Ok(()), "{lines:?}");
+        let got = brain.join().unwrap();
+        assert_eq!(
+            got.replies,
+            [serde_json::json!({"confirm_id": "k1", "approved": false})],
+            "{lines:?}"
+        );
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn confirmations_off_is_sent_only_to_the_brain_the_app_started() {
+        assert_eq!(confirmations_field(false, true), Some(false));
+        assert_eq!(
+            confirmations_field(false, false),
+            None,
+            "unverified brains keep them on"
+        );
+        assert_eq!(confirmations_field(true, true), None);
+        assert_eq!(confirmations_field(true, false), None);
+
+        let run = |url: &str, consent: &str, owner_token: Option<String>, setting: bool| {
+            let mut req = request(url, Mode::DryRun, consent);
+            req.owner_token = owner_token;
+            req.confirmations = setting;
+            let consent = req.consent_file.clone().unwrap();
+            let (ask, _) = asker(vec![Some("y")]);
+            let (tx, rx) = channel();
+            let running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+            let (lines, result) = finish(&rx);
+            assert_eq!(result, Ok(()), "{lines:?}");
+            assert!(running.stop_and_wait(Duration::from_secs(5)));
+            let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+            lines
+        };
+
+        // Unverified brain: even with the setting off, nothing false is sent.
+        let (url, brain) = confirm_brain(None, None);
+        let lines = run(&url, "conf-unverified", None, false);
+        let got = brain.join().unwrap();
+        assert!(
+            got.creates[0].get("confirmations").is_none(),
+            "{:?} {lines:?}",
+            got.creates[0]
+        );
+
+        // The brain the app started (owner token proved): off sends false;
+        // on leaves the brain's own setting alone.
+        for (setting, expected) in [(false, Some(false)), (true, None)] {
+            let token = "k".repeat(64);
+            let (url, brain) = confirm_brain(Some(token.clone()), None);
+            let lines = run(
+                &url,
+                if setting { "conf-owner-on" } else { "conf-owner-off" },
+                Some(token),
+                setting,
+            );
+            let got = brain.join().unwrap();
+            let sent = got.creates[0].get("confirmations").and_then(|v| v.as_bool());
+            assert_eq!(sent, expected, "{:?} {lines:?}", got.creates[0]);
+        }
+    }
+
     /// Fake backends with a microphone (and optionally an Enter wait) put in
     /// place of the platform hooks.
     fn fake_prepare_with(mic: Option<MicFactory>, enter: Option<WaitEnter>) -> Prepare {
@@ -651,6 +889,7 @@ mod tests {
             match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
                 Event::Line(l) => lines.push(l),
                 Event::Finished { result, .. } => return (lines, result),
+                e => panic!("unexpected event mid-run: {e:?} {lines:?}"),
             }
         }
     }
