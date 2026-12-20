@@ -1,0 +1,133 @@
+# Freefall desktop app for Windows (`freefall-windows-app`)
+
+A real Windows app surface for Freefall: a notification-area (tray) icon, a
+small task window, a settings window and a hold-to-talk hotkey. Tasks run
+through the same client stack as the `freefall-windows` command line (the
+shared runner, the consent gate, the session and the Windows capture,
+UI Automation and input backends), so the safety rules are the same.
+
+It is plain Win32 through the pinned `windows` crate the Windows client
+already uses: no GUI framework, no new crate in `Cargo.lock`, no telemetry.
+Release builds have no console window (`windows_subsystem = "windows"`).
+
+## Build and run
+
+```powershell
+cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows-app
+.\clients\target\debug\freefall-windows-app.exe          # tray icon and the window
+.\clients\target\debug\freefall-windows-app.exe --tray   # tray icon only (launch at login uses this)
+.\clients\target\debug\freefall-windows-app.exe --fake   # tasks use the fake backends: nothing captured or touched
+cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows-app
+```
+
+The decision code (modes, the Drive rule, hotkey parsing, settings and key
+redaction, status text, push-to-talk states, the brain plan, the task
+session) is OS-neutral and tested on any OS; the Win32 window (`src/ui.rs`)
+compiles on Windows only. On other OSes the binary says it is a Windows app.
+A second start shows the running app's window instead of starting another.
+
+## What it does
+
+- **Tray icon** with a menu: Show Freefall, the mode (Dry-run, Background,
+  Guide, Drive), Stop, Settings, Quit. Left click shows or hides the window.
+  The tooltip carries the status. Quit always asks; a running task is stopped
+  first, and the brain the app started stops with it.
+- **Task window** (bottom right, above the tray): status (disconnected,
+  starting, ready, running), what a run shares and with whom (full screen or
+  only the Private app's windows, the brain's address, the hosted services
+  you accepted), the mode list, a task field with Send (Enter sends), Stop,
+  the push-to-talk button, the last reply or error, and the run's log
+  (consent, results, `say:` replies, brain notes and errors). Closing the
+  window hides it.
+- **Stop** (window or tray) is Esc twice: the session stops everything and
+  lets go of anything it holds. Esc twice itself works as in the CLI (the
+  low-level hooks start once you accepted the consent dialogs).
+- **Brain lifecycle.** At start the app looks for a brain at the address in
+  Settings (default `ws://127.0.0.1:8765/v1/session`):
+  - a brain the Start menu launcher started (`FREEFALL_OWNER_TOKEN` and
+    `FREEFALL_OWNER_BRAIN` in the environment) is used and must prove its token;
+  - otherwise, when the MSI's bundled Python is next to the app
+    (`<install>\brain\python\python.exe`) or Settings names a Python with the
+    brain installed, the app starts it with the CLI's command
+    (`-I -B -m freefall.cli serve --only-named-hosted`,
+    `FREEFALL_EXIT_WITH_APP=1`, a fresh `FREEFALL_OWNER_TOKEN`), on the next
+    free port if another program holds this one, without a console window.
+    Every session then checks the owner proof;
+  - otherwise a brain that already listens is used unverified, as the CLI
+    does (the log says so);
+  - otherwise the status says how to start one (`freefall-brain.cmd`).
+  The brain's `note:` lines and its exit (with its output) show in the log.
+  Saving a key or changing the planner, speech-to-text, address or Python in
+  Settings restarts the brain the app started.
+
+## Consent and the Drive rule
+
+The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
+
+- **Recipients, before the first frame.** The dialog names who receives the
+  screen, the typed text and the app's text (for example Anthropic, or a
+  hosted safety check). Yes / No, No is the default button. The yes is kept
+  per set of recipients in `~/.freefall/client-consent.json`, as for the CLI;
+  a new recipient asks again.
+- **Drive, on every Drive task.** Selecting Drive in the menu only arms the
+  question. When the task starts, before anything connects, a dialog with an
+  empty text field asks you to type `drive`. Only the typed word allows it,
+  for that task only: Cancel, closing the dialog, `yes` or anything else
+  refuses and nothing reaches the brain. The answer is never kept, never
+  inferred from the selection, and never taken from speech: a transcript only
+  ever becomes task text, and voice can never select Drive. After a Drive
+  task the mode falls back to Dry-run, and Drive is never saved as the
+  starting mode.
+- **Brain confirmations** (send, delete, pay, credentials, quit and close)
+  are denied, as by every client without a confirm dialog (the core client's
+  default). The app has no confirm dialog yet.
+- Background mode acts on one app, so it needs Private mode (Settings).
+
+## Keys and settings
+
+- Settings live in `%APPDATA%\Freefall\windows-app.json`: the planner
+  (`provider:model`, given to the brain as `FREEFALL_PROVIDER`),
+  speech-to-text (`FREEFALL_STT`), safety confirmations, launch at login,
+  privacy (full screen or Private with the app's name), the hotkey, the brain
+  address and an optional brain Python. Empty planner or speech-to-text
+  leaves the brain's own config in charge. The file never holds a key.
+- **API keys** are typed into a password field and kept in **Windows
+  Credential Manager** as generic credentials named `Freefall/<KEY_NAME>`
+  (for example `Freefall/ANTHROPIC_API_KEY`), for this user on this computer.
+  Only the known key names are accepted. The field is cleared after Save and
+  when Settings closes. Settings shows which key names are saved, never any
+  part of a key.
+- A key reaches the brain only as an environment variable of the brain
+  process the app starts. It is never put in the app's own environment, a
+  file or a log line (the app's secret type prints `<redacted>`). A brain the
+  app did not start does not get the app's keys.
+- **Launch at login** writes one value, `Freefall`, under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`:
+  `"<path>\freefall-windows-app.exe" --tray`. Turning it off deletes it.
+
+## Push to talk
+
+Hold the window's button, or the global hotkey (default **Ctrl+Space**,
+`RegisterHotKey`; any Ctrl/Alt/Shift/Win combination with one key in
+Settings). While a hold is live the button reads "Listening... release to
+send"; on release the transcript is put in the task field and sent with the
+selected mode (Drive still asks for the typed word). Voice capture itself is
+behind the `voice::Capture` trait and is not in this build yet (milestone M1
+is built separately): pressing says "voice capture is not in this build yet"
+and records nothing. It never shows "Listening..." without a capture running.
+
+## Still missing compared with the macOS app
+
+- Voice: microphone capture and speech-to-text (wire an M1 implementation of
+  `voice::Capture` into `ui.rs`), spoken replies (SAPI `SpVoice`), Live mode.
+- Interim status: replies (`say:`) and results show when a task ends (the
+  shared runner reports them then); streaming the brain's interim text needs
+  a runner hook.
+- A confirm dialog for brain confirmations (deny by default, a timeout means
+  no, quit and close always ask), and sending `confirmations: false` to a
+  brain the app started when the user turns them off. Today the setting is
+  kept but every confirmation is denied.
+- Follow-up turns in one session (each Send is one session, as the CLI's
+  `--text`), task history, the on-screen overlay for Guide mode, an app icon
+  of its own (the stock application icon is used), MSI packaging and a Start
+  menu entry for the app, and Private-mode app picking from a list.

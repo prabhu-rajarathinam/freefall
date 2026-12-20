@@ -1,0 +1,1476 @@
+//! The Win32 surface: the notification-area icon and its menu, the task
+//! window, the settings window, the hold-to-talk hotkey, and the consent
+//! dialogs a running task asks through.
+//!
+//! Plain Win32 through the `windows` crate. All state lives on the window
+//! thread ([`App`]); a task runs on its own worker thread and reports back
+//! through a channel and a posted message. The consent dialogs are shown on
+//! the worker thread, which waits for the answer.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use freefall_client_core::consent;
+use freefall_client_core::protocol::Mode;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, SetFocus, UnregisterHotKey,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST,
+    ChildWindowFromPoint, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, FindWindowW,
+    GetCursorPos, GetDlgItem, GetMessageW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL,
+    IDI_APPLICATION, IDOK, IDYES, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_PARENTNOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::brain::Brain;
+use crate::credentials::{self, CredentialManager, Store};
+use crate::mode::{self, Ask, MODES, Source};
+use crate::session::{self, Event, Running};
+use crate::settings::{self, KEY_NAMES, STT_CHOICES, Secret, Settings};
+use crate::status;
+use crate::voice::{self, PushToTalk, State};
+use crate::{Options, hotkey, login};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_WORKER: u32 = WM_APP + 2;
+const WM_BRAIN: u32 = WM_APP + 3;
+const WM_SHOW_APP: u32 = WM_APP + 4;
+
+const MAIN_CLASS: PCWSTR = w!("FreefallWindowsApp");
+const SETTINGS_CLASS: PCWSTR = w!("FreefallWindowsAppSettings");
+const PROMPT_CLASS: PCWSTR = w!("FreefallDrivePrompt");
+
+// The task window. Send is IDOK, so Enter in the task field sends.
+const ID_SEND: i32 = IDOK.0;
+const ID_HIDE: i32 = IDCANCEL.0;
+const ID_STATUS: i32 = 101;
+const ID_SHARING: i32 = 102;
+const ID_MODE: i32 = 103;
+const ID_TASK: i32 = 104;
+const ID_STOP: i32 = 106;
+const ID_PTT: i32 = 107;
+const ID_REPLY: i32 = 108;
+const ID_LOG: i32 = 109;
+const ID_SETTINGS: i32 = 110;
+
+// The tray menu.
+const MENU_SHOW: usize = 1001;
+const MENU_MODE: usize = 1010; // + index in MODES
+const MENU_STOP: usize = 1020;
+const MENU_SETTINGS: usize = 1021;
+const MENU_QUIT: usize = 1030;
+
+// The settings window.
+const ID_PROVIDER: i32 = 201;
+const ID_KEY_NAME: i32 = 202;
+const ID_KEY: i32 = 203;
+const ID_KEY_SAVE: i32 = 204;
+const ID_KEY_REMOVE: i32 = 205;
+const ID_KEY_STATUS: i32 = 206;
+const ID_STT: i32 = 207;
+const ID_CONFIRM: i32 = 208;
+const ID_LOGIN: i32 = 209;
+const ID_FULL: i32 = 210;
+const ID_PRIVATE: i32 = 211;
+const ID_PRIVATE_APP: i32 = 212;
+const ID_HOTKEY: i32 = 213;
+const ID_BRAIN_URL: i32 = 214;
+const ID_BRAIN_PYTHON: i32 = 215;
+const ID_SAVE: i32 = 216;
+const ID_SETTINGS_NOTE: i32 = 218;
+
+const ID_PROMPT_EDIT: i32 = 301;
+
+const TIMER_PTT: usize = 1;
+const TIMER_BRAIN: usize = 2;
+const HOTKEY_ID: i32 = 1;
+const VK_LBUTTON: u32 = 0x01;
+// Edit-control messages (Win32_UI_Controls is not needed for three numbers).
+const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
+const BST_CHECKED: isize = 1;
+const LOG_LIMIT: i32 = 60_000;
+
+/// Everything the window thread owns.
+struct App {
+    hwnd: HWND,
+    options: Options,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    mode: Mode,
+    brain: Option<Brain>,
+    brain_status: status::Brain,
+    brain_notes_shown: usize,
+    brain_tx: Sender<Result<Brain, String>>,
+    brain_rx: Receiver<Result<Brain, String>>,
+    running: Option<Running>,
+    recipients: Option<String>,
+    events_tx: Sender<Event>,
+    events_rx: Receiver<Event>,
+    ptt: PushToTalk,
+    /// The key (or mouse button) whose release ends this hold.
+    ptt_release: Option<u32>,
+    hotkey_ok: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static SETTINGS_HWND: Cell<isize> = const { Cell::new(0) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static PROMPT_RESULT: RefCell<Option<(bool, String)>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the app state, unless it is already in use further up the
+/// stack (a message sent while a handler runs): then nothing happens.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn hwnd_from(v: isize) -> HWND {
+    HWND(v as *mut _)
+}
+
+fn item(parent: HWND, id: i32) -> Option<HWND> {
+    // SAFETY: looks up a child of our own window.
+    unsafe { GetDlgItem(Some(parent), id).ok() }
+}
+
+fn set_text(parent: HWND, id: i32, text: &str) {
+    if let Some(h) = item(parent, id) {
+        let t = wide(text);
+        // SAFETY: a child of our own window; `t` outlives the call.
+        unsafe {
+            let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
+        }
+    }
+}
+
+fn get_text(parent: HWND, id: i32) -> String {
+    let Some(h) = item(parent, id) else {
+        return String::new();
+    };
+    // SAFETY: a child of our own window; the buffer is sized from its length.
+    unsafe {
+        let n = GetWindowTextLengthW(h).max(0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        let got = GetWindowTextW(h, &mut buf).max(0) as usize;
+        String::from_utf16_lossy(&buf[..got])
+    }
+}
+
+fn send(parent: HWND, id: i32, msg: u32, wparam: usize, lparam: isize) -> isize {
+    let Some(h) = item(parent, id) else { return -1 };
+    // SAFETY: a message to a child of our own window.
+    unsafe { SendMessageW(h, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))).0 }
+}
+
+fn checked(parent: HWND, id: i32) -> bool {
+    send(parent, id, BM_GETCHECK, 0, 0) == BST_CHECKED
+}
+
+fn set_checked(parent: HWND, id: i32, on: bool) {
+    send(parent, id, BM_SETCHECK, usize::from(on), 0);
+}
+
+fn enable(parent: HWND, id: i32, on: bool) {
+    if let Some(h) = item(parent, id) {
+        // SAFETY: a child of our own window.
+        unsafe {
+            let _ = EnableWindow(h, on);
+        }
+    }
+}
+
+fn combo_add(parent: HWND, id: i32, text: &str) {
+    let t = wide(text);
+    send(parent, id, CB_ADDSTRING, 0, t.as_ptr() as isize);
+}
+
+/// Create a child control with the GUI font.
+fn control(parent: HWND, class: PCWSTR, text: &str, style: u32, id: i32, rect: [i32; 4]) -> Option<HWND> {
+    let t = wide(text);
+    // SAFETY: a child window of our own window; `t` outlives the call.
+    unsafe {
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(t.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3],
+            Some(parent),
+            Some(HMENU(id as isize as *mut _)),
+            None,
+            None,
+        )
+        .ok()?;
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        Some(h)
+    }
+}
+
+fn message(
+    owner: Option<HWND>,
+    text: &str,
+    title: &str,
+    style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
+) -> bool {
+    let (t, c) = (wide(text), wide(title));
+    // SAFETY: NUL-terminated strings that outlive the call.
+    unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), style) == IDYES }
+}
+
+/// A fatal start-up error, shown in a message box (release builds have no console).
+pub fn fatal(e: &str) {
+    message(None, e, "Freefall", MB_OK | MB_ICONERROR | MB_TOPMOST);
+}
+
+pub fn run(options: Options) -> Result<(), String> {
+    // One app per user session: a second start shows the first one's window.
+    // SAFETY: a named mutex held until the process exits; FindWindowW and
+    // PostMessageW only look up and wake our own class.
+    unsafe {
+        let mutex = CreateMutexW(None, true, w!("Local\\FreefallWindowsApp"));
+        if mutex.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(other) = FindWindowW(MAIN_CLASS, PCWSTR::null()) {
+                let _ = PostMessageW(Some(other), WM_SHOW_APP, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        std::mem::forget(mutex);
+    }
+    let settings_path = settings::default_path();
+    let settings = settings_path.as_deref().map(Settings::load).unwrap_or_default();
+    let hwnd = create_main()?;
+    let (events_tx, events_rx) = channel();
+    let (brain_tx, brain_rx) = channel();
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(App {
+            hwnd,
+            options,
+            mode: mode::startable(settings.mode),
+            settings,
+            settings_path,
+            brain: None,
+            brain_status: status::Brain::Starting,
+            brain_notes_shown: 0,
+            brain_tx,
+            brain_rx,
+            running: None,
+            recipients: None,
+            events_tx,
+            events_rx,
+            ptt: PushToTalk::new(Box::new(voice::Unavailable)),
+            ptt_release: None,
+            hotkey_ok: false,
+        })
+    });
+    // SAFETY: registered once; the tray re-adds its icon when Explorer restarts.
+    TASKBAR_CREATED.with(|c| c.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }));
+    tray(hwnd, NIM_ADD, "Freefall");
+    with_app(|app| {
+        if app.options.fake {
+            log(
+                app,
+                "fake backends: tasks use the fixture frame; nothing on this computer is captured or touched",
+            );
+        }
+        register_hotkey(app);
+        start_brain(app);
+        refresh(app);
+    });
+    // SAFETY: a timer on our own window.
+    unsafe { SetTimer(Some(hwnd), TIMER_BRAIN, 2000, None) };
+    if !options.tray_only {
+        show(hwnd);
+    }
+    pump();
+    Ok(())
+}
+
+/// The message loop, with Tab and Enter handling for both windows.
+fn pump() {
+    let mut msg = MSG::default();
+    // SAFETY: the standard loop on this thread.
+    unsafe {
+        while freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
+            == freefall_windows::hooks::Pumped::Message
+        {
+            let main = with_app(|a| a.hwnd);
+            let settings = SETTINGS_HWND.with(Cell::get);
+            if let Some(main) = main
+                && IsDialogMessageW(main, &msg).as_bool()
+            {
+                continue;
+            }
+            if settings != 0 && IsDialogMessageW(hwnd_from(settings), &msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn register_class(name: PCWSTR, proc_: windows::Win32::UI::WindowsAndMessaging::WNDPROC) -> Result<(), String> {
+    // SAFETY: registers a class for windows of this process.
+    unsafe {
+        let instance = GetModuleHandleW(None).map_err(|e| e.message())?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: proc_,
+            hInstance: instance.into(),
+            lpszClassName: name,
+            hCursor: LoadCursorW(None, IDC_ARROW).map_err(|e| e.message())?,
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+            ..Default::default()
+        };
+        // 0 when the class exists already (a second prompt on the same thread).
+        RegisterClassW(&wc);
+    }
+    Ok(())
+}
+
+fn create_main() -> Result<HWND, String> {
+    register_class(MAIN_CLASS, Some(main_proc))?;
+    let (w, h) = (440, 520);
+    // SAFETY: a top-level window of our own class.
+    let hwnd = unsafe {
+        let mut area = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut area as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let (x, y) = if area.right > area.left {
+            (area.right - w - 12, area.bottom - h - 12)
+        } else {
+            (100, 100)
+        };
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            MAIN_CLASS,
+            w!("Freefall"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("cannot create the Freefall window: {}", e.message()))?
+    };
+    let edit = w!("EDIT");
+    let button = w!("BUTTON");
+    let label = w!("STATIC");
+    let tab = WS_TABSTOP.0;
+    control(hwnd, label, "Freefall", 0, ID_STATUS, [12, 10, 404, 20]);
+    control(hwnd, label, "", 0, ID_SHARING, [12, 32, 404, 48]);
+    control(hwnd, label, "Mode:", 0, 0, [12, 90, 40, 20]);
+    control(
+        hwnd,
+        w!("COMBOBOX"),
+        "",
+        tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+        ID_MODE,
+        [56, 86, 220, 200],
+    );
+    for m in MODES {
+        combo_add(hwnd, ID_MODE, &format!("{}: {}", mode::label(m), mode::hint(m)));
+    }
+    control(
+        hwnd,
+        button,
+        "Settings...",
+        tab | BS_PUSHBUTTON as u32,
+        ID_SETTINGS,
+        [296, 85, 120, 26],
+    );
+    control(
+        hwnd,
+        edit,
+        "",
+        tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        ID_TASK,
+        [12, 122, 404, 26],
+    );
+    control(
+        hwnd,
+        button,
+        "Send",
+        tab | BS_DEFPUSHBUTTON as u32,
+        ID_SEND,
+        [12, 156, 90, 30],
+    );
+    control(
+        hwnd,
+        button,
+        "Stop",
+        tab | BS_PUSHBUTTON as u32,
+        ID_STOP,
+        [108, 156, 90, 30],
+    );
+    control(
+        hwnd,
+        button,
+        "",
+        tab | BS_PUSHBUTTON as u32,
+        ID_PTT,
+        [204, 156, 212, 30],
+    );
+    control(hwnd, label, "", 0, ID_REPLY, [12, 196, 404, 52]);
+    control(
+        hwnd,
+        edit,
+        "",
+        WS_BORDER.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+        ID_LOG,
+        [12, 252, 404, 222],
+    );
+    Ok(hwnd)
+}
+
+fn show(hwnd: HWND) {
+    // SAFETY: our own window.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        if let Some(task) = item(hwnd, ID_TASK) {
+            let _ = SetFocus(Some(task));
+        }
+    }
+}
+
+fn toggle(hwnd: HWND) {
+    // SAFETY: our own window.
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    } else {
+        show(hwnd);
+    }
+}
+
+fn tray(hwnd: HWND, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, tip: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        // SAFETY: a stock icon.
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        ..Default::default()
+    };
+    for (slot, c) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+        *slot = c;
+    }
+    // SAFETY: `data` is filled for our own window.
+    unsafe {
+        let _ = Shell_NotifyIconW(action, &data);
+    }
+}
+
+fn log(app: &App, line: &str) {
+    let hwnd = app.hwnd;
+    // Keep the log bounded: drop it when it gets long.
+    if let Some(h) = item(hwnd, ID_LOG)
+        // SAFETY: a child of our own window.
+        && unsafe { GetWindowTextLengthW(h) } > LOG_LIMIT
+    {
+        set_text(hwnd, ID_LOG, "");
+    }
+    send(hwnd, ID_LOG, EM_SETSEL, usize::MAX, -1);
+    let t = wide(&format!("{line}\r\n"));
+    send(hwnd, ID_LOG, EM_REPLACESEL, 0, t.as_ptr() as isize);
+}
+
+fn reply(app: &App, text: &str) {
+    set_text(app.hwnd, ID_REPLY, text);
+}
+
+/// Bring every control in line with the state.
+fn refresh(app: &mut App) {
+    let hwnd = app.hwnd;
+    let running = app.running.as_ref().map(|r| r.mode);
+    let state = status::readiness(&app.brain_status, running);
+    set_text(hwnd, ID_STATUS, &format!("Freefall: {state}"));
+    let url = app
+        .brain
+        .as_ref()
+        .map(|b| b.url.clone())
+        .unwrap_or_else(|| app.settings.brain_url.clone());
+    let private = app.settings.private_app.as_deref();
+    let sharing = if running.is_some() {
+        status::sharing(private, &url, app.recipients.as_deref())
+    } else {
+        let what = private.map_or("your full screen".to_string(), |a| format!("only the windows of {a}"));
+        format!("Not sharing. A task shares {what} with the brain, after you accept who receives it.")
+    };
+    set_text(hwnd, ID_SHARING, &sharing);
+    if let Some(i) = MODES.iter().position(|m| *m == app.mode) {
+        send(hwnd, ID_MODE, CB_SETCURSEL, i, 0);
+    }
+    enable(hwnd, ID_SEND, running.is_none());
+    enable(hwnd, ID_STOP, running.is_some());
+    set_text(hwnd, ID_PTT, &voice::label(&app.ptt.state, &app.settings.hotkey));
+    tray(hwnd, NIM_MODIFY, &format!("Freefall: {state}"));
+}
+
+fn register_hotkey(app: &mut App) {
+    // SAFETY: our own window's hotkey.
+    unsafe {
+        let _ = UnregisterHotKey(Some(app.hwnd), HOTKEY_ID);
+    }
+    app.hotkey_ok = false;
+    match hotkey::parse(&app.settings.hotkey) {
+        Ok(k) => {
+            // SAFETY: as above.
+            let r = unsafe {
+                RegisterHotKey(
+                    Some(app.hwnd),
+                    HOTKEY_ID,
+                    HOT_KEY_MODIFIERS(k.modifiers) | MOD_NOREPEAT,
+                    k.vk,
+                )
+            };
+            match r {
+                Ok(()) => app.hotkey_ok = true,
+                Err(_) => log(
+                    app,
+                    &format!(
+                        "hotkey {} is taken by another app; choose another in Settings",
+                        app.settings.hotkey
+                    ),
+                ),
+            }
+        }
+        Err(e) => log(app, &e),
+    }
+}
+
+/// Start the brain (or find one) off the window thread.
+fn start_brain(app: &mut App) {
+    if app.running.is_some() {
+        log(app, "the brain restarts after the running task");
+        return;
+    }
+    // Stops a brain the app started before (new keys or settings).
+    app.brain = None;
+    app.brain_notes_shown = 0;
+    app.brain_status = status::Brain::Starting;
+    let tx = app.brain_tx.clone();
+    let hwnd = app.hwnd.0 as isize;
+    let s = app.settings.clone();
+    let spawned = std::thread::Builder::new()
+        .name("freefall-brain-start".into())
+        .spawn(move || {
+            let (keys, failed) = credentials::all(&CredentialManager);
+            let env = settings::brain_env(&s, &keys);
+            let mut result = crate::brain::start_or_attach(&s.brain_url, &s.brain_python, &env);
+            if let Ok(b) = &mut result {
+                b.notes.extend(failed.into_iter().map(|f| format!("key left out: {f}")));
+            }
+            let _ = tx.send(result);
+            // SAFETY: wakes our own window from another thread.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd_from(hwnd)), WM_BRAIN, WPARAM(0), LPARAM(0));
+            }
+        });
+    if let Err(e) = spawned {
+        app.brain_status = status::Brain::Off(format!("cannot start the brain: {e}"));
+    }
+}
+
+fn on_brain(app: &mut App) {
+    while let Ok(result) = app.brain_rx.try_recv() {
+        match result {
+            Ok(b) => {
+                for n in &b.notes {
+                    log(app, &format!("brain: {n}"));
+                }
+                app.brain_status = b.status();
+                app.brain = Some(b);
+            }
+            Err(e) => {
+                log(app, &format!("brain: {e}"));
+                app.brain_status = status::Brain::Off(first_line(&e));
+            }
+        }
+    }
+    refresh(app);
+}
+
+/// The brain's notes, and whether it is still there.
+fn watch_brain(app: &mut App) {
+    let Some(b) = app.brain.as_mut() else { return };
+    let notes = b.brain_notes();
+    let exited = b.exited();
+    for n in notes.iter().skip(app.brain_notes_shown) {
+        log(app, &format!("brain: {n}"));
+    }
+    app.brain_notes_shown = notes.len();
+    if let Some(why) = exited {
+        log(app, &why);
+        app.brain = None;
+        app.brain_status =
+            status::Brain::Off("the brain stopped; see the log, then Settings > Save to start it".into());
+        refresh(app);
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or_default().to_string()
+}
+
+/// The task field's text, sent as a task. `source`: typed or spoken.
+fn send_task(app: &mut App) {
+    if app.running.is_some() {
+        reply(app, "A task is running. Stop it first.");
+        return;
+    }
+    let text = get_text(app.hwnd, ID_TASK).trim().to_string();
+    if text.is_empty() {
+        reply(app, "Type a task first.");
+        return;
+    }
+    let Some(b) = app.brain.as_ref() else {
+        reply(
+            app,
+            &format!("No brain yet: {}", status::readiness(&app.brain_status, None)),
+        );
+        return;
+    };
+    let req = session::Request {
+        brain_url: b.url.clone(),
+        owner_token: b.owner_token.clone(),
+        mode: app.mode,
+        text: text.clone(),
+        private_app: app.settings.private_app.clone(),
+        seconds: app.settings.task_seconds,
+        fake: app.options.fake,
+        consent_file: consent::default_path(),
+    };
+    let prepare = if app.options.fake {
+        session::fake_prepare()
+    } else {
+        session::windows_prepare()
+    };
+    let hwnd = app.hwnd.0 as isize;
+    let notify: session::Notify = Arc::new(move || {
+        // SAFETY: wakes our own window from the worker thread.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd_from(hwnd)), WM_WORKER, WPARAM(0), LPARAM(0));
+        }
+    });
+    match session::start(req, prepare, Box::new(ask), app.events_tx.clone(), notify) {
+        Ok(r) => {
+            log(app, &format!("> {text} ({})", mode::label(app.mode)));
+            reply(app, "Working...");
+            set_text(app.hwnd, ID_TASK, "");
+            app.recipients = None;
+            app.running = Some(r);
+        }
+        Err(e) => reply(app, &e),
+    }
+    refresh(app);
+}
+
+fn on_worker(app: &mut App) {
+    while let Ok(e) = app.events_rx.try_recv() {
+        match e {
+            Event::Line(line) => {
+                if let Some(r) = status::recipients(&line) {
+                    app.recipients = Some(r);
+                }
+                if let Some(said) = status::said(&line) {
+                    reply(app, said);
+                }
+                log(app, &line);
+            }
+            Event::Finished { mode: m, result } => {
+                app.running = None;
+                app.mode = mode::after_run(m);
+                let ours = app.brain.as_ref().is_some_and(|b| b.owner_token.is_some());
+                match result {
+                    Ok(()) => log(app, "task ended"),
+                    Err(e) => {
+                        let e = if ours { e } else { freefall_windows::explain(e) };
+                        log(app, &format!("error: {e}"));
+                        reply(app, &format!("Error: {}", first_line(&e)));
+                    }
+                }
+                if m == Mode::Drive {
+                    log(
+                        app,
+                        "Drive ended; the next task is Dry-run unless you choose Drive again",
+                    );
+                }
+            }
+        }
+    }
+    refresh(app);
+}
+
+/// A consent question from the running task, on the worker thread.
+fn ask(kind: Ask, question: &str) -> Option<String> {
+    let text = mode::dialog_text(question);
+    match kind {
+        Ask::Recipients => {
+            let yes = message(
+                None,
+                &format!("{text}\n\nAccept and send the screen?"),
+                "Freefall: who receives your screen",
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            );
+            mode::answer(kind, yes, "")
+        }
+        Ask::Drive => {
+            let (ok, typed) = prompt_drive(&text);
+            mode::answer(kind, ok, &typed)
+        }
+    }
+}
+
+fn select_mode(app: &mut App, requested: Mode) {
+    match mode::select(app.mode, requested, Source::Menu)
+        .and_then(|m| mode::available(m, app.settings.private_app.as_deref()).map(|()| m))
+    {
+        Ok(m) => {
+            app.mode = m;
+            if m == Mode::Drive {
+                reply(
+                    app,
+                    "Drive: each task asks you to type drive first. Drive is never kept after the task.",
+                );
+            }
+        }
+        Err(e) => reply(app, &e),
+    }
+    refresh(app);
+}
+
+fn stop(app: &mut App) {
+    if let Some(r) = &app.running {
+        r.stop();
+        log(app, "Stop pressed: stopping everything");
+    }
+    app.ptt.cancel();
+}
+
+fn ptt_press(app: &mut App, release: u32) {
+    let state = app.ptt.press().clone();
+    if state == State::Listening {
+        app.ptt_release = Some(release);
+        // SAFETY: a timer on our own window.
+        unsafe { SetTimer(Some(app.hwnd), TIMER_PTT, 40, None) };
+    }
+    refresh(app);
+}
+
+fn ptt_poll(app: &mut App) {
+    let Some(vk) = app.ptt_release else {
+        // SAFETY: our own timer.
+        unsafe {
+            let _ = KillTimer(Some(app.hwnd), TIMER_PTT);
+        }
+        return;
+    };
+    // SAFETY: reads the key state.
+    let down = unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    if down {
+        return;
+    }
+    app.ptt_release = None;
+    // SAFETY: our own timer.
+    unsafe {
+        let _ = KillTimer(Some(app.hwnd), TIMER_PTT);
+    }
+    if let State::Heard(text) = app.ptt.release().clone() {
+        // A transcript is only ever task text: the mode stays as selected,
+        // and Drive still asks for the typed word in its dialog.
+        set_text(app.hwnd, ID_TASK, &text);
+        app.ptt.state = State::Idle;
+        send_task(app);
+    }
+    refresh(app);
+}
+
+/// Quit always confirms; a running task is stopped first.
+fn quit(hwnd: HWND) {
+    let running = with_app(|a| a.running.is_some()).unwrap_or(false);
+    let question = if running {
+        "A task is running. Stop it and quit Freefall? The brain Freefall started stops too."
+    } else {
+        "Quit Freefall? The brain Freefall started stops too."
+    };
+    if !message(
+        Some(hwnd),
+        question,
+        "Quit Freefall",
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) {
+        return;
+    }
+    let running = with_app(|a| a.running.take()).flatten();
+    if let Some(r) = running {
+        r.stop_and_wait(Duration::from_secs(5));
+    }
+    tray(hwnd, NIM_DELETE, "");
+    // Drop the brain (it stops) and the rest of the state.
+    APP.with(|cell| drop(cell.borrow_mut().take()));
+    let settings = SETTINGS_HWND.with(Cell::get);
+    // SAFETY: our own windows.
+    unsafe {
+        if settings != 0 {
+            let _ = DestroyWindow(hwnd_from(settings));
+        }
+        let _ = DestroyWindow(hwnd);
+        PostQuitMessage(0);
+    }
+}
+
+fn tray_menu(hwnd: HWND) {
+    let Some((current, running)) = with_app(|a| (a.mode, a.running.is_some())) else {
+        return;
+    };
+    // SAFETY: a popup menu owned here and destroyed below.
+    let chosen = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show Freefall"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (i, m) in MODES.iter().enumerate() {
+            let label = if *m == Mode::Drive {
+                wide("Drive (type drive before each task)")
+            } else {
+                wide(mode::label(*m))
+            };
+            let flags = if *m == current {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, MENU_MODE + i, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let stop_flags = if running { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(menu, stop_flags, MENU_STOP, w!("Stop"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        chosen
+    };
+    match chosen {
+        MENU_SHOW => show(hwnd),
+        MENU_STOP => {
+            with_app(stop);
+        }
+        MENU_SETTINGS => open_settings(),
+        MENU_QUIT => quit(hwnd),
+        c if (MENU_MODE..MENU_MODE + MODES.len()).contains(&c) => {
+            with_app(|a| select_mode(a, MODES[c - MENU_MODE]));
+        }
+        _ => {}
+    }
+}
+
+extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let low = (wparam.0 & 0xFFFF) as i32;
+    let high = ((wparam.0 >> 16) & 0xFFFF) as u32;
+    match msg {
+        WM_TRAY => {
+            match (lparam.0 & 0xFFFF) as u32 {
+                WM_LBUTTONUP => toggle(hwnd),
+                WM_RBUTTONUP => tray_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_WORKER => {
+            with_app(on_worker);
+            LRESULT(0)
+        }
+        WM_BRAIN => {
+            with_app(on_brain);
+            LRESULT(0)
+        }
+        WM_SHOW_APP => {
+            show(hwnd);
+            LRESULT(0)
+        }
+        WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
+            with_app(|a| {
+                if let Ok(k) = hotkey::parse(&a.settings.hotkey) {
+                    ptt_press(a, k.vk);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_PTT => {
+                    with_app(ptt_poll);
+                }
+                TIMER_BRAIN => {
+                    with_app(watch_brain);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_PARENTNOTIFY if low as u32 == WM_LBUTTONDOWN => {
+            // The push-to-talk button held with the mouse.
+            let pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            // SAFETY: hit-tests our own window.
+            let hit = unsafe { ChildWindowFromPoint(hwnd, pt) };
+            if item(hwnd, ID_PTT) == Some(hit) {
+                with_app(|a| ptt_press(a, VK_LBUTTON));
+            }
+            // SAFETY: default handling.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_COMMAND => {
+            match (low, high) {
+                (ID_SEND, _) => {
+                    with_app(send_task);
+                }
+                (ID_HIDE, _) => {
+                    // SAFETY: our own window.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                (ID_STOP, BN_CLICKED) => {
+                    with_app(stop);
+                }
+                (ID_SETTINGS, BN_CLICKED) => open_settings(),
+                (ID_MODE, CBN_SELCHANGE) => {
+                    let i = send(hwnd, ID_MODE, CB_GETCURSEL, 0, 0);
+                    if let Some(m) = usize::try_from(i).ok().and_then(|i| MODES.get(i)) {
+                        let m = *m;
+                        with_app(|a| select_mode(a, m));
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Closing the window hides it; Quit is in the tray menu.
+            // SAFETY: our own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        _ => {
+            let recreated = TASKBAR_CREATED.with(Cell::get);
+            if recreated != 0 && msg == recreated {
+                tray(hwnd, NIM_ADD, "Freefall");
+                with_app(refresh);
+            }
+            // SAFETY: default handling for everything else.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+fn open_settings() {
+    let existing = SETTINGS_HWND.with(Cell::get);
+    if existing != 0 {
+        show(hwnd_from(existing));
+        return;
+    }
+    if register_class(SETTINGS_CLASS, Some(settings_proc)).is_err() {
+        return;
+    }
+    // SAFETY: a top-level window of our own class.
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            SETTINGS_CLASS,
+            w!("Freefall Settings"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            160,
+            100,
+            500,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+    }) else {
+        return;
+    };
+    SETTINGS_HWND.with(|c| c.set(hwnd.0 as isize));
+    let (edit, button, label) = (w!("EDIT"), w!("BUTTON"), w!("STATIC"));
+    let tab = WS_TABSTOP.0;
+    let field = tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32;
+    let mut y = 12;
+    let row = |y: &mut i32, text: &str, h: i32| {
+        control(hwnd, label, text, 0, 0, [12, *y + 3, 150, 20]);
+        let top = *y;
+        *y += h + 8;
+        top
+    };
+    let top = row(&mut y, "Planner (provider:model)", 24);
+    control(hwnd, edit, "", field, ID_PROVIDER, [166, top, 306, 24]);
+    let top = row(&mut y, "API key name", 24);
+    control(
+        hwnd,
+        w!("COMBOBOX"),
+        "",
+        tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+        ID_KEY_NAME,
+        [166, top, 306, 220],
+    );
+    for name in KEY_NAMES {
+        combo_add(hwnd, ID_KEY_NAME, name);
+    }
+    let top = row(&mut y, "API key", 24);
+    control(hwnd, edit, "", field | ES_PASSWORD as u32, ID_KEY, [166, top, 306, 24]);
+    let top = row(&mut y, "", 26);
+    control(
+        hwnd,
+        button,
+        "Save key",
+        tab | BS_PUSHBUTTON as u32,
+        ID_KEY_SAVE,
+        [166, top, 100, 26],
+    );
+    control(
+        hwnd,
+        button,
+        "Remove key",
+        tab | BS_PUSHBUTTON as u32,
+        ID_KEY_REMOVE,
+        [272, top, 100, 26],
+    );
+    control(hwnd, label, "", 0, ID_KEY_STATUS, [12, y, 460, 52]);
+    y += 58;
+    let top = row(&mut y, "Speech-to-text", 24);
+    control(
+        hwnd,
+        w!("COMBOBOX"),
+        "",
+        tab | CBS_DROPDOWN as u32 | WS_VSCROLL.0,
+        ID_STT,
+        [166, top, 306, 200],
+    );
+    for c in STT_CHOICES.iter().filter(|c| !c.is_empty()) {
+        combo_add(hwnd, ID_STT, c);
+    }
+    control(
+        hwnd,
+        label,
+        "Empty: the brain's own setting.",
+        0,
+        0,
+        [166, y - 4, 306, 18],
+    );
+    y += 18;
+    control(
+        hwnd,
+        button,
+        "Safety confirmations (ask before send, delete, pay, credentials)",
+        tab | BS_AUTOCHECKBOX as u32,
+        ID_CONFIRM,
+        [12, y, 460, 22],
+    );
+    y += 26;
+    control(
+        hwnd,
+        button,
+        "Launch Freefall at login",
+        tab | BS_AUTOCHECKBOX as u32,
+        ID_LOGIN,
+        [12, y, 460, 22],
+    );
+    y += 30;
+    control(
+        hwnd,
+        button,
+        "Share the full screen",
+        tab | WS_GROUP.0 | BS_AUTORADIOBUTTON as u32,
+        ID_FULL,
+        [12, y, 460, 22],
+    );
+    y += 24;
+    control(
+        hwnd,
+        button,
+        "Private: share only this app",
+        BS_AUTORADIOBUTTON as u32,
+        ID_PRIVATE,
+        [12, y, 200, 22],
+    );
+    control(hwnd, edit, "", field | WS_GROUP.0, ID_PRIVATE_APP, [216, y, 256, 24]);
+    y += 34;
+    let top = row(&mut y, "Hold-to-talk hotkey", 24);
+    control(hwnd, edit, "", field, ID_HOTKEY, [166, top, 306, 24]);
+    let top = row(&mut y, "Brain address", 24);
+    control(hwnd, edit, "", field, ID_BRAIN_URL, [166, top, 306, 24]);
+    let top = row(&mut y, "Brain Python (optional)", 24);
+    control(hwnd, edit, "", field, ID_BRAIN_PYTHON, [166, top, 306, 24]);
+    control(
+        hwnd,
+        button,
+        "Save",
+        tab | BS_DEFPUSHBUTTON as u32,
+        ID_SAVE,
+        [266, y, 100, 30],
+    );
+    control(
+        hwnd,
+        button,
+        "Close",
+        tab | BS_PUSHBUTTON as u32,
+        IDCANCEL.0,
+        [372, y, 100, 30],
+    );
+    control(hwnd, label, "", 0, ID_SETTINGS_NOTE, [12, y + 36, 460, 40]);
+    with_app(|app| fill_settings(app, hwnd));
+    show(hwnd);
+}
+
+fn fill_settings(app: &App, hwnd: HWND) {
+    let s = &app.settings;
+    set_text(hwnd, ID_PROVIDER, &s.provider);
+    let key = settings::key_name(&s.provider).unwrap_or(KEY_NAMES[0]);
+    if let Some(i) = KEY_NAMES.iter().position(|k| *k == key) {
+        send(hwnd, ID_KEY_NAME, CB_SETCURSEL, i, 0);
+    }
+    set_text(hwnd, ID_STT, &s.stt);
+    set_checked(hwnd, ID_CONFIRM, s.confirmations);
+    set_checked(hwnd, ID_LOGIN, s.launch_at_login);
+    set_checked(hwnd, ID_FULL, s.private_app.is_none());
+    set_checked(hwnd, ID_PRIVATE, s.private_app.is_some());
+    set_text(hwnd, ID_PRIVATE_APP, s.private_app.as_deref().unwrap_or_default());
+    set_text(hwnd, ID_HOTKEY, &s.hotkey);
+    set_text(hwnd, ID_BRAIN_URL, &s.brain_url);
+    set_text(hwnd, ID_BRAIN_PYTHON, &s.brain_python);
+    key_status(hwnd);
+}
+
+/// Which keys are kept: names only, never a value.
+fn key_status(hwnd: HWND) {
+    let saved: Vec<&str> = KEY_NAMES
+        .iter()
+        .copied()
+        .filter(|n| matches!(CredentialManager.get(n), Ok(Some(_))))
+        .collect();
+    let text = if saved.is_empty() {
+        "No key saved. Keys stay in Windows Credential Manager and reach only the brain Freefall starts.".into()
+    } else {
+        format!(
+            "Saved in Windows Credential Manager: {}. They reach only the brain Freefall starts.",
+            saved.join(", ")
+        )
+    };
+    set_text(hwnd, ID_KEY_STATUS, &text);
+}
+
+fn selected_key_name(hwnd: HWND) -> Option<&'static str> {
+    usize::try_from(send(hwnd, ID_KEY_NAME, CB_GETCURSEL, 0, 0))
+        .ok()
+        .and_then(|i| KEY_NAMES.get(i).copied())
+}
+
+fn save_key(hwnd: HWND, remove: bool) {
+    let note = |t: &str| set_text(hwnd, ID_SETTINGS_NOTE, t);
+    let Some(name) = selected_key_name(hwnd) else {
+        note("Choose the key name first.");
+        return;
+    };
+    let result = if remove {
+        CredentialManager.delete(name)
+    } else {
+        let key = Secret::new(get_text(hwnd, ID_KEY).trim());
+        // The field is cleared whatever happens: the key is not left on screen.
+        set_text(hwnd, ID_KEY, "");
+        CredentialManager.set(name, &key)
+    };
+    match result {
+        Ok(()) => {
+            note(&if remove {
+                format!("{name} removed. The brain restarts without it.")
+            } else {
+                format!("{name} saved. The brain restarts to use it.")
+            });
+            with_app(start_brain);
+            with_app(refresh);
+        }
+        Err(e) => note(&e),
+    }
+    key_status(hwnd);
+}
+
+fn save_settings(hwnd: HWND) {
+    let note = |t: &str| set_text(hwnd, ID_SETTINGS_NOTE, t);
+    let Some(mut s) = with_app(|a| a.settings.clone()) else {
+        return;
+    };
+    let before = s.clone();
+    s.provider = get_text(hwnd, ID_PROVIDER);
+    s.stt = get_text(hwnd, ID_STT);
+    s.confirmations = checked(hwnd, ID_CONFIRM);
+    s.launch_at_login = checked(hwnd, ID_LOGIN);
+    s.private_app = if checked(hwnd, ID_PRIVATE) {
+        let app = get_text(hwnd, ID_PRIVATE_APP).trim().to_string();
+        if app.is_empty() {
+            note("Name the app Private mode shares (for example notepad).");
+            return;
+        }
+        Some(app)
+    } else {
+        None
+    };
+    s.hotkey = get_text(hwnd, ID_HOTKEY).trim().to_string();
+    if let Err(e) = hotkey::parse(&s.hotkey) {
+        note(&e);
+        return;
+    }
+    s.brain_url = get_text(hwnd, ID_BRAIN_URL).trim().to_string();
+    if let Err(e) = freefall_client_core::transport::loopback_addr(&s.brain_url) {
+        note(&e);
+        return;
+    }
+    s.brain_python = get_text(hwnd, ID_BRAIN_PYTHON).trim().to_string();
+    let mut problems = Vec::new();
+    if s.launch_at_login != before.launch_at_login {
+        let exe = std::env::current_exe().unwrap_or_default();
+        if let Err(e) = login::set(s.launch_at_login, &exe) {
+            problems.push(e);
+            s.launch_at_login = before.launch_at_login;
+        }
+    }
+    let path = with_app(|a| a.settings_path.clone()).flatten();
+    if let Some(p) = &path
+        && let Err(e) = s.save(p)
+    {
+        problems.push(e);
+    }
+    let restart = (&s.provider, &s.stt, &s.brain_url, &s.brain_python)
+        != (&before.provider, &before.stt, &before.brain_url, &before.brain_python);
+    with_app(|a| {
+        a.settings = s.clone();
+        if mode::available(a.mode, a.settings.private_app.as_deref()).is_err() {
+            a.mode = Mode::DryRun;
+        }
+        if s.hotkey != before.hotkey || !a.hotkey_ok {
+            register_hotkey(a);
+        }
+        if restart || matches!(a.brain_status, status::Brain::Off(_)) {
+            start_brain(a);
+        }
+        refresh(a);
+    });
+    if problems.is_empty() {
+        let confirm = if s.confirmations {
+            ""
+        } else {
+            " Confirmations stay on for now: this app denies every confirmation until it has its own confirm dialog."
+        };
+        note(&format!("Saved.{confirm}"));
+    } else {
+        note(&problems.join(" "));
+    }
+}
+
+extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let low = (wparam.0 & 0xFFFF) as i32;
+    let high = ((wparam.0 >> 16) & 0xFFFF) as u32;
+    match msg {
+        WM_COMMAND => {
+            match (low, high) {
+                // Enter in a field sends IDOK.
+                (ID_SAVE, _) | (1, _) => save_settings(hwnd),
+                (ID_KEY_SAVE, BN_CLICKED) => save_key(hwnd, false),
+                (ID_KEY_REMOVE, BN_CLICKED) => save_key(hwnd, true),
+                (id, _) if id == IDCANCEL.0 => close_settings(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            close_settings(hwnd);
+            LRESULT(0)
+        }
+        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn close_settings(hwnd: HWND) {
+    // The key field never outlives the window.
+    set_text(hwnd, ID_KEY, "");
+    SETTINGS_HWND.with(|c| c.set(0));
+    // SAFETY: our own window.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// ------------------------------------------------------------ drive prompt
+
+/// The Drive question with a text field, on the calling (worker) thread.
+/// Returns whether OK was pressed and what was typed. Closing or Cancel is
+/// no; there is no default text, so only typing `drive` allows Drive.
+fn prompt_drive(question: &str) -> (bool, String) {
+    if register_class(PROMPT_CLASS, Some(prompt_proc)).is_err() {
+        return (false, String::new());
+    }
+    PROMPT_RESULT.with(|r| *r.borrow_mut() = None);
+    // SAFETY: a top-level window of our own class on this thread.
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            PROMPT_CLASS,
+            w!("Freefall: allow Drive mode for this task?"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            300,
+            240,
+            460,
+            250,
+            None,
+            None,
+            None,
+            None,
+        )
+    }) else {
+        return (false, String::new());
+    };
+    let label = format!("{question}\n\nType drive and press OK to allow it for this task only.");
+    control(hwnd, w!("STATIC"), &label, 0, 0, [12, 12, 420, 110]);
+    control(
+        hwnd,
+        w!("EDIT"),
+        "",
+        WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        ID_PROMPT_EDIT,
+        [12, 128, 420, 24],
+    );
+    control(
+        hwnd,
+        w!("BUTTON"),
+        "OK",
+        WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
+        IDOK.0,
+        [226, 166, 100, 30],
+    );
+    control(
+        hwnd,
+        w!("BUTTON"),
+        "Cancel",
+        WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+        IDCANCEL.0,
+        [332, 166, 100, 30],
+    );
+    show(hwnd);
+    if let Some(e) = item(hwnd, ID_PROMPT_EDIT) {
+        // SAFETY: our own control.
+        unsafe {
+            let _ = SetFocus(Some(e));
+        }
+    }
+    let mut msg = MSG::default();
+    let result = loop {
+        if let Some(r) = PROMPT_RESULT.with(|r| r.borrow_mut().take()) {
+            break r;
+        }
+        // SAFETY: this thread's message loop for the prompt.
+        unsafe {
+            if freefall_windows::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0)
+                != freefall_windows::hooks::Pumped::Message
+            {
+                break (false, String::new());
+            }
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    };
+    // SAFETY: our own window.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    result
+}
+
+extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let answer = |r: (bool, String)| PROMPT_RESULT.with(|p| *p.borrow_mut() = Some(r));
+    match msg {
+        WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == IDOK.0 => {
+            answer((true, get_text(hwnd, ID_PROMPT_EDIT)));
+            LRESULT(0)
+        }
+        WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == IDCANCEL.0 => {
+            answer((false, String::new()));
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            answer((false, String::new()));
+            LRESULT(0)
+        }
+        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}

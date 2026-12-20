@@ -1,0 +1,67 @@
+//! Freefall desktop app for Windows.
+//!
+//! A notification-area icon with a menu, a small task window, a settings
+//! window, a hold-to-talk hotkey, and the brain started in the background.
+//! Tasks run through the same client stack as `freefall-windows` (the
+//! runner, the consent gate, the session and the Windows backends).
+//!
+//! Everything that decides something is OS-neutral and tested on any OS:
+//! [`mode`] (which modes, the Drive rule), [`hotkey`], [`settings`] (and key
+//! redaction), [`credentials`], [`login`], [`status`], [`voice`], [`brain`]
+//! and [`session`]. The `ui` module is the Win32 window and is compiled on
+//! Windows only.
+
+pub mod brain;
+pub mod credentials;
+pub mod hotkey;
+pub mod login;
+pub mod mode;
+pub mod session;
+pub mod settings;
+pub mod status;
+pub mod voice;
+
+#[cfg(windows)]
+mod ui;
+
+/// Run the app. `--tray`: start with the icon only (launch at login);
+/// `--fake`: run tasks on the fake backends (nothing on this computer is
+/// captured or touched).
+pub fn main() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut options = Options::default();
+    for a in &args {
+        match a.as_str() {
+            login::TRAY_FLAG => options.tray_only = true,
+            "--fake" => options.fake = true,
+            other => {
+                eprintln!("unknown argument {other}\nusage: freefall-windows-app [--tray] [--fake]");
+                return 2;
+            }
+        }
+    }
+    run(options)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub tray_only: bool,
+    pub fake: bool,
+}
+
+#[cfg(windows)]
+fn run(options: Options) -> i32 {
+    match ui::run(options) {
+        Ok(()) => 0,
+        Err(e) => {
+            ui::fatal(&e);
+            1
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run(_: Options) -> i32 {
+    eprintln!("freefall-windows-app is a Windows app; use freefall-linux or the macOS app here");
+    2
+}

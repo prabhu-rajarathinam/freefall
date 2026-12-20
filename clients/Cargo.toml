@@ -4,9 +4,13 @@
 #
 # Dependencies are pinned exactly here (`=x.y.z`) and every transitive one is
 # fixed with its checksum in Cargo.lock. Build with `--locked`.
+#
+# windows-app (the Windows desktop app: tray, window, settings) is plain Win32
+# through the same pinned `windows` crate as windows/ (Microsoft, MIT OR
+# Apache-2.0): it adds no crate to Cargo.lock, only `windows` features.
 [workspace]
 resolver = "3"
-members = ["protocol", "core", "windows", "linux", "brain/pycompat", "brain/gate", "brain/lines"]
+members = ["protocol", "core", "windows", "windows-app", "linux", "brain/pycompat", "brain/gate", "brain/lines"]
 
 [workspace.package]
 version = "0.3.0"

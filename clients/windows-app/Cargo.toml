@@ -1,0 +1,40 @@
+[package]
+name = "freefall-windows-app"
+description = "Freefall desktop app for Windows: tray icon, task window, settings, push to talk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "freefall-windows-app"
+path = "src/main.rs"
+
+[dependencies]
+freefall-client-core.workspace = true
+freefall-windows = { path = "../windows" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# A stand-in brain for the session tests (already in Cargo.lock).
+tungstenite.workspace = true
+
+# The same pinned `windows` crate as clients/windows (no new crate in
+# Cargo.lock): plain Win32 for the window, the notification-area icon, the
+# hotkey, Credential Manager and the HKCU Run key. Only the features used.
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
