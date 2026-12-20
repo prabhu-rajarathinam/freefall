@@ -223,6 +223,10 @@ fn run(
         user_events: stoppable(prepared.monitor, stop, send.clone()),
         consent: Some(gate),
         owner_token: req.owner_token.clone(),
+        // Typed tasks only so far: the microphone and the press-Enter stop
+        // belong to the desktop push-to-talk wiring.
+        mic: None,
+        enter: None,
     };
     runner::run_with_output(freefall_windows::CLIENT_NAME, a, prepared.backends, hooks, |line| {
         send(Event::Line(line))
