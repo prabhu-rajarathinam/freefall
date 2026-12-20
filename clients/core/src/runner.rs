@@ -129,8 +129,9 @@ pub const NO_MIC: &str = "microphone is not available in this client: use --voic
 /// `--voice` without a terminal to press Enter in.
 pub const VOICE_NEEDS_TERMINAL: &str = "--voice needs a terminal: it records until you press Enter there. \
      Use --voice-file WAV or --text instead";
-/// Shown on stderr while the microphone records.
-pub const LISTENING: &str = "Listening: speak now, press Enter to stop... ";
+/// Output line while the microphone records (the desktop app shows it while
+/// push to talk listens).
+pub const LISTENING: &str = "Listening: speak now, press Enter to stop...";
 /// Printed for a brain this launch did not start: it holds no token we
 /// gave it, so it cannot prove what it is.
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
@@ -297,7 +298,12 @@ fn send_audio<T: Transport>(c: &mut Client<T>, chunks: &[Vec<u8>]) -> Result<usi
 /// keeps reading the brain (it closes a socket that leaves its pings
 /// unanswered). Esc twice also ends the recording, and then nothing more
 /// is sent. Returns the bytes sent.
-fn record<T: Transport>(c: &mut Client<T>, start: MicStart, enter: WaitEnter) -> Result<usize, String> {
+fn record<T: Transport>(
+    c: &mut Client<T>,
+    start: MicStart,
+    enter: WaitEnter,
+    output: &mut impl FnMut(String),
+) -> Result<usize, String> {
     let rec = start()?;
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -306,11 +312,9 @@ fn record<T: Transport>(c: &mut Client<T>, start: MicStart, enter: WaitEnter) ->
             let _ = done_tx.send(enter());
         })
         .map_err(|e| format!("cannot wait for Enter: {e}"))?;
-    {
-        use std::io::Write;
-        eprint!("{LISTENING}");
-        let _ = std::io::stderr().flush();
-    }
+    // One output line like every other status line: the CLI prints it and the
+    // desktop app shows "Listening" when it arrives, after the mic really opened.
+    output(LISTENING.to_string());
     let mut sent = 0;
     let mut live = || -> Result<(), String> {
         loop {
@@ -466,7 +470,7 @@ pub fn run_with_output(
             None
         }
         Request::Audio(chunks) => Some(send_audio(&mut c, &chunks)?),
-        Request::Mic(start, enter) => Some(record(&mut c, start, enter)?),
+        Request::Mic(start, enter) => Some(record(&mut c, start, enter, &mut output)?),
     };
     if let Some(bytes) = audio
         && !c.stopped()
@@ -1456,8 +1460,13 @@ mod tests {
         assert_eq!(got.order, "saaae", "{out:?}");
         assert_eq!(got.audio, chunks.concat());
         assert_eq!(got.audio_seqs, [1, 2, 3]);
+        assert!(out.contains(&LISTENING.to_string()), "{out:?}");
         assert!(out.contains(&"voice: sent 62 ms of audio".to_string()), "{out:?}");
         assert!(out.contains(&"heard: open the notes".to_string()), "{out:?}");
+        // The listening line comes from the microphone hook, not a terminal:
+        // the recording opens before it and the audio follows it.
+        let listening = out.iter().position(|l| l == LISTENING).unwrap();
+        assert!(out.iter().skip(listening).any(|l| l.starts_with("voice: sent")));
 
         // A silent microphone: closed again, nothing to transcribe.
         log.borrow_mut().clear();

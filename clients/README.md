@@ -62,7 +62,8 @@ pending. Windows is a preview; report differences on your setup.
 | App that starts its own brain | Ships | Desktop tray app `freefall-windows-app.exe`, the Start menu entry "Freefall" |
 | Typed tasks | Ships | Desktop app; `freefall-windows --text`; `freefall.cmd` (dry-run) |
 | Modes: dry-run, guide, background, drive | Ships | `freefall-windows --mode`; Drive asks you to type `drive` first, on every run |
-| Voice input (push to talk) | Ships in the terminal client | `freefall-windows --voice` (microphone) or `--voice-file` |
+| Voice input (push to talk) | Ships | Desktop app push-to-talk button and hold-to-talk hotkey (no speech-to-text named by default: set `FREEFALL_STT` or `stt` for the brain it starts); `freefall-windows --voice` (microphone) or `--voice-file` |
+| Confirm dialog for risky actions | Pending | Every confirmation is denied until the desktop app has its own confirm dialog |
 | Overlay companion (on-screen pointer and drawings) | Pending | |
 | Spoken replies | Ships in the desktop app | Settings > Speak replies (off by default): Windows built-in voices (`System.Speech`), `say:` replies only; Stop or the push-to-talk button/hotkey silences it |
 | Live mode | Pending | |

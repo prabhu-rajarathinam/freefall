@@ -1,4 +1,5 @@
-//! One typed task, run through the shared client stack.
+//! One task (typed, or spoken with push to talk), run through the shared
+//! client stack.
 //!
 //! The run is the CLI's (`runner::run_with_output`), on a worker thread: the
 //! same arguments and checks, the same consent gate before the first frame
@@ -7,11 +8,18 @@
 //! client's default; the app has no confirm dialog yet). Stop in the window
 //! or the tray is Esc twice: the session stops everything and lets go of
 //! anything it holds.
+//!
+//! A spoken task adds two hooks the window drives: the microphone
+//! (`freefall_windows::win::audio::start` on Windows, after the recipients
+//! accepted; the runner refuses `--voice` with a clear error when there is
+//! none) and "press Enter" ([`Release::wait`]): the window signals it when
+//! the button or hotkey is let go, and Stop signals it too, so the worker
+//! never waits for a release that will not come.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,7 +27,7 @@ use freefall_client_core::backend::Backends;
 use freefall_client_core::consent::Gate;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{self, Args, FAKE_TARGET, MicStart, RunHooks, WaitEnter};
 use freefall_client_core::session::UserMonitor;
 use freefall_client_core::{fakes, safety::UserEvent};
 
@@ -43,20 +51,42 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// the worker, when the session first polls it (after the consent dialogs).
 pub type StartMonitor = Box<dyn FnOnce() -> Result<UserMonitor, String>>;
 
+/// Builds the microphone hook on the worker thread. Send, so a [`Prepare`]
+/// closure can carry it across threads; the hook itself need not be Send.
+pub type MicFactory = Box<dyn FnOnce() -> MicStart + Send>;
+
 /// The backends of one run, built on the worker thread.
 pub struct Prepared {
     pub backends: Backends,
     pub target: TargetBinding,
     pub monitor: Option<StartMonitor>,
+    /// The microphone hook for a spoken task. None: the platform's own
+    /// (`freefall_windows::win::audio::start` on Windows, nothing on other
+    /// OSes, where `--voice` is refused with a clear error). Tests put a
+    /// fake recording here.
+    pub mic: Option<MicFactory>,
+    /// Blocks until the user releases push to talk. None: the window's
+    /// release signal (or Stop). Tests may supply their own.
+    pub enter: Option<WaitEnter>,
 }
 
 pub type Prepare = Box<dyn FnOnce(&Args) -> Result<Prepared, String> + Send>;
+
+/// What a task asks the brain: typed text, or speech recorded by the
+/// microphone that the brain transcribes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    Text,
+    Voice,
+}
 
 #[derive(Debug, Clone)]
 pub struct Request {
     pub brain_url: String,
     pub owner_token: Option<String>,
     pub mode: Mode,
+    pub kind: RequestKind,
+    /// The typed request; ignored for [`RequestKind::Voice`].
     pub text: String,
     pub private_app: Option<String>,
     pub seconds: u64,
@@ -66,7 +96,9 @@ pub struct Request {
     pub consent_file: Option<PathBuf>,
 }
 
-/// The CLI's arguments for `req`, checked by the CLI's own parser.
+/// The CLI's arguments for `req`, checked by the CLI's own parser. A spoken
+/// task passes `--voice` instead of `--text`; the parser takes exactly one
+/// request.
 pub fn args(req: &Request) -> Result<Args, String> {
     mode::available(req.mode, req.private_app.as_deref())?;
     let mut v: Vec<String> = vec![
@@ -74,11 +106,12 @@ pub fn args(req: &Request) -> Result<Args, String> {
         req.brain_url.clone(),
         "--mode".into(),
         req.mode.as_str().into(),
-        "--text".into(),
-        req.text.clone(),
-        "--seconds".into(),
-        req.seconds.to_string(),
     ];
+    match req.kind {
+        RequestKind::Text => v.extend(["--text".into(), req.text.clone()]),
+        RequestKind::Voice => v.push("--voice".into()),
+    }
+    v.extend(["--seconds".into(), req.seconds.to_string()]);
     if let Some(app) = &req.private_app {
         v.extend(["--private".to_string(), app.clone()]);
     }
@@ -88,15 +121,19 @@ pub fn args(req: &Request) -> Result<Args, String> {
     runner::parse_args(&v).map_err(|e| e.lines().next().unwrap_or_default().to_string())
 }
 
-/// The fake backends (any OS).
+/// The fake backends (any OS); the microphone hook is the platform's own.
 pub fn fake_prepare() -> Prepare {
-    Box::new(|a: &Args| {
-        Ok(Prepared {
-            backends: fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0,
-            target: FAKE_TARGET,
-            monitor: None,
-        })
-    })
+    Box::new(|a: &Args| Ok(fake_prepared(a)))
+}
+
+fn fake_prepared(a: &Args) -> Prepared {
+    Prepared {
+        backends: fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0,
+        target: FAKE_TARGET,
+        monitor: None,
+        mic: None,
+        enter: None,
+    }
 }
 
 /// The real Windows backends, as `freefall-windows` builds them.
@@ -114,6 +151,8 @@ pub fn windows_prepare() -> Prepare {
                 let monitor = win::monitor::Monitor::start()?;
                 Ok(Box::new(move || monitor.drain()) as UserMonitor)
             })),
+            mic: None,
+            enter: None,
         })
     })
 }
@@ -132,18 +171,66 @@ pub fn sharing_line(a: &Args) -> String {
     )
 }
 
+/// The window's "released" signal to the runner's press-Enter wait. Sticky:
+/// a release that arrives before the runner reaches its wait (a consent
+/// dialog is still open, or the brain is slow) is remembered, so the wait
+/// returns at once and the recording stops as soon as the runner starts it.
+#[derive(Clone, Default)]
+pub struct Release {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Release {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Let the wait return. Idempotent; may be called before [`wait`](Self::wait).
+    pub fn signal(&self) {
+        let (lock, cv) = &*self.state;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *released = true;
+        cv.notify_all();
+    }
+
+    pub fn signalled(&self) -> bool {
+        *self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Block until [`signal`](Self::signal), or return at once when it was
+    /// already signalled.
+    pub fn wait(&self) -> Result<(), String> {
+        let (lock, cv) = &*self.state;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+        Ok(())
+    }
+}
+
 /// A task running on its worker thread.
 pub struct Running {
     pub mode: Mode,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    /// The spoken task's press-Enter wait; release ends the recording.
+    release: Release,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Running {
-    /// Stop everything, as Esc twice does.
+    /// Stop everything, as Esc twice does. Also ends a push-to-talk wait, so
+    /// a spoken task never leaves the worker waiting for a release.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.release.signal();
+    }
+
+    /// The push-to-talk button or hotkey was released: let the recording
+    /// finish. Remembered if the runner is not listening yet.
+    pub fn release(&self) {
+        self.release.signal();
     }
 
     pub fn finished(&self) -> bool {
@@ -178,6 +265,8 @@ pub fn start(
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let (worker_stop, worker_done) = (stop.clone(), done.clone());
+    let release = Release::new();
+    let worker_release = release.clone();
     let mode = req.mode;
     let handle = std::thread::Builder::new()
         .name("freefall-task".into())
@@ -190,7 +279,7 @@ pub fn start(
                     notify();
                 }
             };
-            let result = run(&a, req, prepare, ask, worker_stop, &send);
+            let result = run(&a, req, prepare, ask, worker_stop, worker_release, &send);
             worker_done.store(true, Ordering::SeqCst);
             send(Event::Finished { mode, result });
         })
@@ -199,8 +288,24 @@ pub fn start(
         mode,
         stop,
         done,
+        release,
         handle: Some(handle),
     })
+}
+
+/// The platform's microphone hook for `--voice`. On Windows the real WASAPI
+/// capture, opened only once the runner reaches it (after the recipients
+/// accepted and the first frame went out).
+#[cfg(windows)]
+fn default_mic() -> Option<MicStart> {
+    Some(Box::new(freefall_windows::win::audio::start))
+}
+
+/// Other OSes have no microphone backend: the runner refuses `--voice` with
+/// its clear "microphone is not available in this client" error.
+#[cfg(not(windows))]
+fn default_mic() -> Option<MicStart> {
+    None
 }
 
 fn run(
@@ -209,9 +314,16 @@ fn run(
     prepare: Prepare,
     mut ask: AskFn,
     stop: Arc<AtomicBool>,
+    release: Release,
     send: &(impl Fn(Event) + Clone + 'static),
 ) -> Result<(), String> {
-    let prepared = prepare(a)?;
+    let Prepared {
+        backends,
+        target,
+        monitor,
+        mic,
+        enter,
+    } = prepare(a)?;
     let gate = Gate::new(
         req.consent_file.clone(),
         false,
@@ -219,16 +331,16 @@ fn run(
     )
     .sharing(sharing_line(a));
     let hooks = RunHooks {
-        target: prepared.target,
-        user_events: stoppable(prepared.monitor, stop, send.clone()),
+        target,
+        user_events: stoppable(monitor, stop, send.clone()),
         consent: Some(gate),
         owner_token: req.owner_token.clone(),
-        // Typed tasks only so far: the microphone and the press-Enter stop
-        // belong to the desktop push-to-talk wiring.
-        mic: None,
-        enter: None,
+        mic: mic.map(|make| make()).or_else(default_mic),
+        // Release to send: the window signals it on release, and Stop
+        // signals it too so the worker never waits forever.
+        enter: Some(enter.unwrap_or_else(|| Box::new(move || release.wait()))),
     };
-    runner::run_with_output(freefall_windows::CLIENT_NAME, a, prepared.backends, hooks, |line| {
+    runner::run_with_output(freefall_windows::CLIENT_NAME, a, backends, hooks, |line| {
         send(Event::Line(line))
     })
 }
@@ -276,11 +388,20 @@ mod tests {
             brain_url: url.into(),
             owner_token: None,
             mode,
+            kind: RequestKind::Text,
             text: "open the notes".into(),
             private_app: None,
             seconds: 20,
             fake: true,
             consent_file: Some(dir.join("client-consent.json")),
+        }
+    }
+
+    fn spoken(url: &str, mode: Mode, consent: &str) -> Request {
+        Request {
+            kind: RequestKind::Voice,
+            text: String::new(),
+            ..request(url, mode, consent)
         }
     }
 
@@ -294,10 +415,19 @@ mod tests {
             (a.mode, a.private.as_deref(), a.seconds),
             (Mode::Background, Some("notepad"), 20)
         );
+        assert_eq!(a.text.as_deref(), Some("open the notes"));
         r.text = "   ".into();
         assert!(args(&r).is_err());
         let a = args(&request("ws://127.0.0.1:8765/v1/session", Mode::Drive, "args2")).unwrap();
         assert!(sharing_line(&a).contains("full screen") && sharing_line(&a).contains("Stop"));
+        // A spoken task passes --voice instead of --text; no text is needed.
+        let a = args(&spoken("ws://127.0.0.1:8765/v1/session", Mode::DryRun, "args3")).unwrap();
+        assert!(a.voice && a.text.is_none() && a.has_request());
+        assert_eq!(
+            args(&r).unwrap_err(),
+            "--text needs a non-empty request",
+            "typed tasks are unchanged"
+        );
     }
 
     /// A WebSocket brain on loopback: answers session.created and, when
@@ -349,6 +479,158 @@ mod tests {
             (true, frames)
         });
         (url, handle)
+    }
+
+    /// What the voice stub brain received.
+    #[derive(Default)]
+    struct VoiceGot {
+        connected: bool,
+        frames: usize,
+        audio: Vec<u8>,
+        audio_seqs: Vec<u32>,
+        order: String,
+        kinds: Vec<String>,
+        creates: Vec<serde_json::Value>,
+    }
+
+    /// A WebSocket brain on loopback that records the audio it receives. On
+    /// `input.audio.end` it ends the task titled `title`, or refuses the
+    /// request with the brain error `(code, message)`. A typed request is a
+    /// test failure: the app must have sent `--voice`.
+    fn voice_brain(title: &'static str, error: Option<(&'static str, &'static str)>) -> (String, JoinHandle<VoiceGot>) {
+        use freefall_client_core::media::{self, MediaKind};
+        use freefall_client_core::protocol::{encode, ev};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut got = VoiceGot::default();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return got,
+                }
+            };
+            got.connected = true;
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(bytes) => match media::decode(&bytes).unwrap() {
+                        (MediaKind::ScreenFrame, ..) => {
+                            got.frames += 1;
+                            got.order.push('s');
+                        }
+                        (MediaKind::AudioIn, _, seq, payload) => {
+                            got.audio_seqs.push(seq);
+                            got.audio.extend_from_slice(payload);
+                            got.order.push('a');
+                        }
+                        (kind, ..) => panic!("the client sent {kind:?}"),
+                    },
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        if kind == ev::SESSION_CREATE {
+                            got.creates.push(v["data"].clone());
+                        }
+                        let reply = match kind.as_str() {
+                            ev::SESSION_CREATE => {
+                                let created = serde_json::json!({"session": "s_1", "brain": "test",
+                                    "provider": "anthropic:claude-sonnet-5", "decider": "local",
+                                    "stt": "openai:whisper-1"});
+                                Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                            }
+                            ev::INPUT_AUDIO_END => {
+                                assert_eq!(v["data"], serde_json::json!({}));
+                                got.order.push('e');
+                                Some(match error {
+                                    Some((code, message)) => {
+                                        let e = serde_json::json!({"code": code, "message": message});
+                                        encode(ev::ERROR, Some("s_1"), 1.0, 2, &e)
+                                    }
+                                    None => {
+                                        let task = serde_json::json!({"task_id": 1, "state": "done", "title": title});
+                                        encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task)
+                                    }
+                                })
+                            }
+                            ev::INPUT_TEXT_APPEND => panic!("a spoken task must not send typed text"),
+                            _ => None,
+                        };
+                        got.kinds.push(kind);
+                        if let Some(r) = reply {
+                            ws.send(Message::text(r)).unwrap();
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    /// Fake backends with a microphone (and optionally an Enter wait) put in
+    /// place of the platform hooks.
+    fn fake_prepare_with(mic: Option<MicFactory>, enter: Option<WaitEnter>) -> Prepare {
+        let (mut mic, mut enter) = (mic, enter);
+        Box::new(move |a: &Args| {
+            let mut prepared = fake_prepared(a);
+            prepared.mic = mic.take();
+            prepared.enter = enter.take();
+            Ok(prepared)
+        })
+    }
+
+    /// A microphone factory for [`fake_prepare_with`].
+    fn mic_factory(chunks: Vec<Vec<u8>>, log: Arc<Mutex<Vec<&'static str>>>) -> MicFactory {
+        Box::new(move || fake_mic(chunks, log))
+    }
+
+    /// A microphone that opens with `chunks` ready and records open/close in
+    /// `log`; the sender stays alive until `stop` closes it.
+    fn fake_mic(chunks: Vec<Vec<u8>>, log: Arc<Mutex<Vec<&'static str>>>) -> MicStart {
+        Box::new(move || {
+            log.lock().unwrap().push("open");
+            let (tx, rx) = channel();
+            for chunk in &chunks {
+                tx.send(chunk.clone()).unwrap();
+            }
+            Ok(freefall_client_core::runner::Recording {
+                chunks: rx,
+                stop: Box::new(move || {
+                    log.lock().unwrap().push("close");
+                    drop(tx);
+                    Ok(())
+                }),
+            })
+        })
+    }
+
+    /// The next lines until `want` arrives; panics if the run ends first.
+    fn wait_for_line(rx: &Receiver<Event>, want: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the run reports the line")
+            {
+                Event::Line(l) => {
+                    let done = l == want;
+                    lines.push(l);
+                    if done {
+                        return lines;
+                    }
+                }
+                e => panic!("ended early: {e:?} {lines:?}"),
+            }
+        }
     }
 
     /// Answers each question with `answers` in order, recording what was asked.
@@ -454,5 +736,279 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         assert_eq!(quiet().len(), 2);
         assert!(quiet().is_empty(), "one Stop, one Esc twice");
+    }
+
+    #[test]
+    fn release_signal_is_sticky_and_wakes_a_waiting_thread() {
+        // Signalled before anyone waits: the wait returns at once.
+        let early = Release::new();
+        assert!(!early.signalled());
+        early.signal();
+        assert!(early.signalled());
+        assert_eq!(early.wait(), Ok(()));
+        early.signal();
+        assert_eq!(early.wait(), Ok(()), "signalling twice is harmless");
+
+        // A waiter blocks until the signal comes.
+        let release = Release::new();
+        let waiter = release.clone();
+        let (done_tx, done_rx) = channel();
+        let thread = std::thread::spawn(move || {
+            let _ = done_tx.send(waiter.wait());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "the wait blocks while push to talk is held"
+        );
+        release.signal();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_spoken_task_streams_audio_until_release_and_reports_what_was_heard() {
+        use freefall_client_core::protocol::ev;
+        use freefall_client_core::runner::LISTENING;
+        use freefall_client_core::voice::CHUNK_BYTES;
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::DryRun, "voice-run");
+        let consent = req.consent_file.clone().unwrap();
+        let chunks = vec![vec![1u8; CHUNK_BYTES], vec![2u8; CHUNK_BYTES], vec![3u8; 100]];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ask, asked) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(
+            req,
+            fake_prepare_with(Some(mic_factory(chunks.clone(), log.clone())), None),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut lines = wait_for_line(&rx, LISTENING);
+        assert_eq!(*log.lock().unwrap(), ["open"], "the microphone is open while listening");
+        // The chunks went out, but the task waits for the release.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!running.finished(), "no transcription before push to talk is released");
+        running.release();
+        let (rest, result) = finish(&rx);
+        lines.extend(rest);
+        assert_eq!(result, Ok(()), "{lines:?}");
+        assert_eq!(*log.lock().unwrap(), ["open", "close"], "release closes the microphone");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Ask::Recipients],
+            "the recipients dialog came first"
+        );
+        let sharing = lines.iter().position(|l| l.starts_with("Freefall is sharing")).unwrap();
+        let listening = lines.iter().position(|l| l == LISTENING).unwrap();
+        assert!(
+            sharing < listening,
+            "the listening line comes after the first frame: {lines:?}"
+        );
+        assert!(lines.contains(&"voice: sent 62 ms of audio".to_string()), "{lines:?}");
+        assert!(lines.contains(&"heard: open the notes".to_string()), "{lines:?}");
+        let got = brain.join().unwrap();
+        assert!(got.connected);
+        assert!(got.frames >= 1);
+        assert_eq!(got.audio, chunks.concat(), "every chunk reached the brain in order");
+        assert_eq!(got.audio_seqs, [1, 2, 3]);
+        assert_eq!(got.order, "saaae", "frame, audio, then input.audio.end: {lines:?}");
+        let kinds = |k: &str| got.kinds.iter().filter(|x| *x == k).count();
+        assert_eq!(kinds(ev::INPUT_AUDIO_END), 1, "input.audio.end is sent once");
+        assert_eq!(kinds(ev::INPUT_TEXT_APPEND), 0, "a spoken task sends no typed text");
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn an_injected_enter_hook_can_end_the_recording_instead_of_the_release_signal() {
+        use freefall_client_core::runner::LISTENING;
+        use freefall_client_core::voice::CHUNK_BYTES;
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::DryRun, "voice-enter");
+        let consent = req.consent_file.clone().unwrap();
+        let chunks = vec![vec![4u8; CHUNK_BYTES]];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (go_tx, go_rx) = channel::<()>();
+        let enter: WaitEnter = Box::new(move || go_rx.recv().map_err(|_| "the test let go".to_string()));
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(
+            req,
+            fake_prepare_with(Some(mic_factory(chunks.clone(), log.clone())), Some(enter)),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _ = wait_for_line(&rx, LISTENING);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !running.finished(),
+            "the injected Enter wait is still blocking the recording"
+        );
+        go_tx.send(()).unwrap();
+        let (_, result) = finish(&rx);
+        assert_eq!(result, Ok(()));
+        let got = brain.join().unwrap();
+        assert_eq!(got.audio, chunks.concat());
+        assert_eq!(got.order, "sae");
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn a_spoken_drive_task_still_needs_the_typed_word_and_never_uses_the_transcript() {
+        use freefall_client_core::runner::LISTENING;
+        // The dialog answer is a transcript-like phrase, not the typed word:
+        // nothing connects and the microphone never opens.
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::Drive, "voice-drive-no");
+        let consent = req.consent_file.clone().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ask, asked) = asker(vec![Some("open the notes")]);
+        let (tx, rx) = channel();
+        let _running = start(
+            req,
+            fake_prepare_with(Some(mic_factory(vec![vec![1u8; 2000]], log.clone())), None),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let (lines, result) = finish(&rx);
+        assert_eq!(
+            result,
+            Err("drive mode not allowed: you did not type drive".into()),
+            "{lines:?}"
+        );
+        assert_eq!(*asked.lock().unwrap(), [Ask::Drive], "Drive is asked first");
+        assert!(log.lock().unwrap().is_empty(), "the microphone never opened");
+        assert!(!brain.join().unwrap().connected, "nothing reached the brain");
+
+        // The typed word in the dialog allows Drive for this task only; the
+        // spoken task then records and sends its audio.
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::Drive, "voice-drive-yes");
+        let consent_yes = req.consent_file.clone().unwrap();
+        let chunks = vec![vec![7u8; 2000]];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ask, asked) = asker(vec![Some("drive"), Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(
+            req,
+            fake_prepare_with(Some(mic_factory(chunks.clone(), log.clone())), None),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let lines = wait_for_line(&rx, LISTENING);
+        running.release();
+        let (rest, result) = finish(&rx);
+        assert_eq!(result, Ok(()), "{lines:?} {rest:?}");
+        assert_eq!(*asked.lock().unwrap(), [Ask::Drive, Ask::Recipients]);
+        let got = brain.join().unwrap();
+        assert_eq!(got.creates[0]["drive_consent"], true);
+        assert_eq!(got.audio, chunks.concat());
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+        let _ = std::fs::remove_dir_all(consent_yes.parent().unwrap());
+    }
+
+    #[test]
+    fn stop_ends_a_spoken_task_that_is_still_held() {
+        use freefall_client_core::runner::LISTENING;
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::DryRun, "voice-stop");
+        let consent = req.consent_file.clone().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let chunks = vec![vec![1u8; 2000], vec![2u8; 2000]];
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(
+            req,
+            fake_prepare_with(Some(mic_factory(chunks, log.clone())), None),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut lines = wait_for_line(&rx, LISTENING);
+        // The button is still held: Stop itself must signal the Enter wait,
+        // or the worker would wait for a release that never comes.
+        running.stop();
+        let (rest, result) = finish(&rx);
+        lines.extend(rest);
+        assert_eq!(result, Ok(()), "{lines:?}");
+        assert!(lines.contains(&"stopped: Esc pressed twice".to_string()), "{lines:?}");
+        assert_eq!(*log.lock().unwrap(), ["open", "close"], "Stop closes the microphone");
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        assert!(brain.join().unwrap().connected);
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn microphone_and_brain_audio_errors_end_the_spoken_task_with_their_reason() {
+        use freefall_client_core::runner::LISTENING;
+        use freefall_client_core::voice::CHUNK_BYTES;
+        // The microphone cannot open: the runner reports it as the run error
+        // and no listening line is sent.
+        let (url, brain) = voice_brain("open the notes", None);
+        let req = spoken(&url, Mode::DryRun, "voice-mic-error");
+        let consent = req.consent_file.clone().unwrap();
+        let failing_mic: MicFactory =
+            Box::new(|| -> MicStart { Box::new(|| Err("microphone: no recording device".into())) });
+        let (ask, asked) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let _running = start(
+            req,
+            fake_prepare_with(Some(failing_mic), None),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let (lines, result) = finish(&rx);
+        assert_eq!(result, Err("microphone: no recording device".into()), "{lines:?}");
+        assert_eq!(*asked.lock().unwrap(), [Ask::Recipients]);
+        assert!(
+            lines.iter().all(|l| l != LISTENING),
+            "no listening line without an open microphone: {lines:?}"
+        );
+        assert!(
+            brain.join().unwrap().connected,
+            "the run reached the brain before opening the mic"
+        );
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+
+        // The brain refuses the audio (for example no speech): the audio
+        // still ended properly and the brain's words are the run error.
+        let (url, brain) = voice_brain("open the notes", Some(("audio_empty", "No audio: hold the talk keys")));
+        let req = spoken(&url, Mode::DryRun, "voice-brain-error");
+        let consent = req.consent_file.clone().unwrap();
+        let chunks = vec![vec![5u8; CHUNK_BYTES], vec![6u8; CHUNK_BYTES]];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(
+            req,
+            fake_prepare_with(Some(mic_factory(chunks.clone(), log)), None),
+            ask,
+            tx,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let _ = wait_for_line(&rx, LISTENING);
+        running.release();
+        let (rest, result) = finish(&rx);
+        assert_eq!(result, Err("No audio: hold the talk keys".into()), "{rest:?}");
+        assert!(rest.contains(&"voice: sent 60 ms of audio".to_string()), "{rest:?}");
+        let got = brain.join().unwrap();
+        assert_eq!(got.order, "saae", "frame, audio, then input.audio.end");
+        assert_eq!(got.audio, chunks.concat());
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
     }
 }

@@ -57,6 +57,11 @@ pub fn said(line: &str) -> Option<&str> {
     line.strip_prefix("say: ")
 }
 
+/// What the brain heard for a spoken request (`heard: ...`), if any.
+pub fn heard(line: &str) -> Option<&str> {
+    line.strip_prefix("heard: ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +106,8 @@ mod tests {
         );
         assert_eq!(said("say: Done."), Some("Done."));
         assert_eq!(said("c_1 ok=true "), None);
+        assert_eq!(heard("heard: open the notes"), Some("open the notes"));
+        assert_eq!(heard("voice: sent 62 ms of audio"), None);
+        assert_eq!(heard("heard:"), None, "no transcript, no heard line");
     }
 }

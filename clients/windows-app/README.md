@@ -16,7 +16,7 @@ Release builds have no console window (`windows_subsystem = "windows"`).
 cargo build --locked --manifest-path clients/Cargo.toml -p freefall-windows-app
 .\clients\target\debug\freefall-windows-app.exe          # tray icon and the window
 .\clients\target\debug\freefall-windows-app.exe --tray   # tray icon only (launch at login uses this)
-.\clients\target\debug\freefall-windows-app.exe --fake   # tasks use the fake backends: nothing captured or touched
+.\clients\target\debug\freefall-windows-app.exe --fake   # fake backends: no screen captured, no input touched (push to talk still records the microphone)
 cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows-app
 ```
 
@@ -110,12 +110,41 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
 
 Hold the window's button, or the global hotkey (default **Ctrl+Space**,
 `RegisterHotKey`; any Ctrl/Alt/Shift/Win combination with one key in
-Settings). While a hold is live the button reads "Listening... release to
-send"; on release the transcript is put in the task field and sent with the
-selected mode (Drive still asks for the typed word). Voice capture itself is
-behind the `voice::Capture` trait and is not in this build yet (milestone M1
-is built separately): pressing says "voice capture is not in this build yet"
-and records nothing. It never shows "Listening..." without a capture running.
+Settings). Pressing with no task running starts a spoken task through the
+same runner as a typed task (`--voice` instead of `--text`), on the worker
+thread and in the selected mode:
+
+- The button reads **Starting... release to send** while the runner shows
+  its consent dialogs (recipients on first run, and the typed Drive word in
+  Drive mode), connects and sends the first frame. Voice never answers a
+  consent dialog and never selects Drive.
+- When the runner opens the microphone and reports `Listening: speak now,
+  press Enter to stop...`, the button reads **Listening... release to send**.
+  It never says Listening before the microphone really opened.
+- Releasing the button or hotkey (or Stop, in the window or the tray) ends
+  the recording: the rest of the audio and `input.audio.end` go to the
+  brain, and the button reads **Transcribing...** until the brain reports
+  the transcript (`heard: <transcript>`) as **Heard: ...**, then the task
+  runs. A successful task returns the button to Idle; a microphone error, a
+  brain refusal (no speech, nothing recorded) or any other failure shows
+  **Push to talk: <reason>** until the next press or Stop.
+- A release that comes before Listening (a consent dialog was still open) is
+  remembered: the recording stops as soon as the runner reaches it, so
+  nothing is heard and the button shows the runner's error. Stop signals the
+  same wait, so the worker is never left waiting for a release.
+- Pressing while a task is running starts nothing and says so in the reply
+  area. A transcript only ever becomes the task's text; it never answers a
+  consent question and never selects a mode.
+
+Speech-to-text must be named for the brain the app starts: the app runs the
+bundled brain with `serve --only-named-hosted`, so hosted speech-to-text is
+off until you set **Speech-to-text** in Settings (`FREEFALL_STT`, for
+example `openai:gpt-4o-mini-transcribe` with its key saved) or `stt` in the
+brain's config; otherwise the brain refuses the audio and the button shows
+its error. The microphone is opened only after the recipients accepted and
+closes on release (WASAPI shared mode, default recording device). If
+Windows blocks it, turn on "Let desktop apps access your microphone" in
+Settings > Privacy & security > Microphone.
 
 ## Spoken replies
 
@@ -134,9 +163,8 @@ output device.
 
 ## Still missing compared with the macOS app
 
-- Voice: microphone capture and speech-to-text (wire an M1 implementation of
-  `voice::Capture` into `ui.rs`), Live mode. Spoken replies use the Windows
-  built-in voice only: there is no cloud voice and no Settings voice picker.
+- Live mode. Spoken replies use the Windows built-in voice only: there is no
+  cloud voice and no Settings voice picker.
 - Interim status: replies (`say:`) and results show when a task ends (the
   shared runner reports them then); streaming the brain's interim text needs
   a runner hook.
@@ -144,7 +172,8 @@ output device.
   no, quit and close always ask), and sending `confirmations: false` to a
   brain the app started when the user turns them off. Today the setting is
   kept but every confirmation is denied.
-- Follow-up turns in one session (each Send is one session, as the CLI's
-  `--text`), task history, the on-screen overlay for Guide mode, an app icon
-  of its own (the stock application icon is used), MSI packaging and a Start
-  menu entry for the app, and Private-mode app picking from a list.
+- A local speech models picker in the app (the Settings field passes any
+  `FREEFALL_STT` value to the brain; local models are configured in the
+  brain, not picked here), task history, the on-screen overlay for Guide
+  mode, an app icon of its own (the stock application icon is used), code
+  signing, and Private-mode app picking from a list.

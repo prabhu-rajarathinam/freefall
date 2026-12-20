@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use freefall_client_core::consent;
 use freefall_client_core::protocol::Mode;
+use freefall_client_core::runner;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -50,7 +51,7 @@ use crate::session::{self, Event, Running};
 use crate::settings::{self, KEY_NAMES, STT_CHOICES, Secret, Settings};
 use crate::speech::Speaker;
 use crate::status;
-use crate::voice::{self, PushToTalk, State};
+use crate::voice::{self, Hold};
 use crate::{Options, hotkey, login};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -130,7 +131,9 @@ struct App {
     recipients: Option<String>,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
-    ptt: PushToTalk,
+    /// The push-to-talk hold: its state machine, driven by the spoken task's
+    /// worker lines (started on press, released to send).
+    ptt: Hold,
     /// The key (or mouse button) whose release ends this hold.
     ptt_release: Option<u32>,
     hotkey_ok: bool,
@@ -299,7 +302,7 @@ pub fn run(options: Options) -> Result<(), String> {
             recipients: None,
             events_tx,
             events_rx,
-            ptt: PushToTalk::new(Box::new(voice::Unavailable)),
+            ptt: Hold::new(),
             ptt_release: None,
             hotkey_ok: false,
             speech,
@@ -313,7 +316,8 @@ pub fn run(options: Options) -> Result<(), String> {
         if app.options.fake {
             log(
                 app,
-                "fake backends: tasks use the fixture frame; nothing on this computer is captured or touched",
+                "fake backends: tasks use the fixture frame; no screen is captured and no input is touched \
+                 (push to talk still records the microphone)",
             );
         }
         register_hotkey(app);
@@ -669,34 +673,25 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or_default().to_string()
 }
 
-/// The task field's text, sent as a task. `source`: typed or spoken.
-fn send_task(app: &mut App) {
-    if app.running.is_some() {
-        reply(app, "A task is running. Stop it first.");
-        return;
-    }
-    let text = get_text(app.hwnd, ID_TASK).trim().to_string();
-    if text.is_empty() {
-        reply(app, "Type a task first.");
-        return;
-    }
-    let Some(b) = app.brain.as_ref() else {
-        reply(
-            app,
-            &format!("No brain yet: {}", status::readiness(&app.brain_status, None)),
-        );
-        return;
-    };
-    let req = session::Request {
+/// The request for the selected mode, as typed text or as a spoken task.
+fn request(app: &App, kind: session::RequestKind, text: String) -> session::Request {
+    let b = app.brain.as_ref().expect("the caller checked the brain first");
+    session::Request {
         brain_url: b.url.clone(),
         owner_token: b.owner_token.clone(),
         mode: app.mode,
-        text: text.clone(),
+        kind,
+        text,
         private_app: app.settings.private_app.clone(),
         seconds: app.settings.task_seconds,
         fake: app.options.fake,
         consent_file: consent::default_path(),
-    };
+    }
+}
+
+/// Start a session on its worker thread, with the dialogs and the
+/// notification that wakes this window.
+fn start_session(app: &App, req: session::Request) -> Result<Running, String> {
     let prepare = if app.options.fake {
         session::fake_prepare()
     } else {
@@ -709,7 +704,37 @@ fn send_task(app: &mut App) {
             let _ = PostMessageW(Some(hwnd_from(hwnd)), WM_WORKER, WPARAM(0), LPARAM(0));
         }
     });
-    match session::start(req, prepare, Box::new(ask), app.events_tx.clone(), notify) {
+    session::start(req, prepare, Box::new(ask), app.events_tx.clone(), notify)
+}
+
+/// Why no task can start now: one is running, or there is no brain.
+fn cannot_start(app: &App) -> Option<String> {
+    if app.running.is_some() {
+        return Some("A task is running. Stop it first.".into());
+    }
+    if app.brain.is_none() {
+        return Some(format!("No brain yet: {}", status::readiness(&app.brain_status, None)));
+    }
+    None
+}
+
+/// The task field's text, sent as a typed task.
+fn send_task(app: &mut App) {
+    if app.running.is_some() {
+        reply(app, "A task is running. Stop it first.");
+        return;
+    }
+    let text = get_text(app.hwnd, ID_TASK).trim().to_string();
+    if text.is_empty() {
+        reply(app, "Type a task first.");
+        return;
+    }
+    if let Some(why) = cannot_start(app) {
+        reply(app, &why);
+        return;
+    }
+    let req = request(app, session::RequestKind::Text, text.clone());
+    match start_session(app, req) {
         Ok(r) => {
             log(app, &format!("> {text} ({})", mode::label(app.mode)));
             reply(app, "Working...");
@@ -729,6 +754,13 @@ fn on_worker(app: &mut App) {
                 if let Some(r) = status::recipients(&line) {
                     app.recipients = Some(r);
                 }
+                // A spoken task's lines: the runner says when the microphone
+                // really opened, and what the brain heard.
+                if line == runner::LISTENING {
+                    app.ptt.listening();
+                } else if let Some(heard) = status::heard(&line) {
+                    app.ptt.heard(heard);
+                }
                 if let Some(said) = status::said(&line) {
                     reply(app, said);
                     // Spoken replies: only `say:` replies are ever spoken.
@@ -747,11 +779,17 @@ fn on_worker(app: &mut App) {
                 app.mode = mode::after_run(m);
                 let ours = app.brain.as_ref().is_some_and(|b| b.owner_token.is_some());
                 match result {
-                    Ok(()) => log(app, "task ended"),
+                    Ok(()) => {
+                        log(app, "task ended");
+                        app.ptt.finish(None);
+                    }
                     Err(e) => {
                         let e = if ours { e } else { freefall_windows::explain(e) };
                         log(app, &format!("error: {e}"));
                         reply(app, &format!("Error: {}", first_line(&e)));
+                        // A failed spoken task shows why in the button until
+                        // the next press (or Stop).
+                        app.ptt.finish(Some(&first_line(&e)));
                     }
                 }
                 if m == Mode::Drive {
@@ -806,21 +844,72 @@ fn select_mode(app: &mut App, requested: Mode) {
 
 fn stop(app: &mut App) {
     if let Some(r) = &app.running {
+        // Running::stop also signals the spoken task's Enter wait, so the
+        // worker never stays blocked when the button is still held.
         r.stop();
         log(app, "Stop pressed: stopping everything");
     }
+    if app.ptt_release.take().is_some() {
+        // SAFETY: our own timer.
+        unsafe {
+            let _ = KillTimer(Some(app.hwnd), TIMER_PTT);
+        }
+    }
     app.ptt.cancel();
     app.speech.stop();
+    refresh(app);
 }
 
+/// Push to talk pressed: start a spoken task on the worker if none runs.
+/// The hold starts in "Starting..." and becomes "Listening..." only when the
+/// worker reports the runner's listening line (after any consent dialogs and
+/// the first frame). The mode stays as selected: voice never selects Drive,
+/// and in Drive the runner still asks for the typed word in its dialog.
 fn ptt_press(app: &mut App, release: u32) {
     // The talk shortcut and button silence a spoken reply at once.
     app.speech.stop();
-    let state = app.ptt.press().clone();
-    if state == State::Listening {
-        app.ptt_release = Some(release);
-        // SAFETY: a timer on our own window.
-        unsafe { SetTimer(Some(app.hwnd), TIMER_PTT, 40, None) };
+    if app.ptt.active() {
+        return; // autorepeat or a second press during the same hold
+    }
+    if let Some(why) = cannot_start(app) {
+        reply(app, &why);
+        refresh(app);
+        return;
+    }
+    let req = request(app, session::RequestKind::Voice, String::new());
+    app.ptt.press();
+    match start_session(app, req) {
+        Ok(r) => {
+            log(app, &format!("> (voice) ({})", mode::label(app.mode)));
+            reply(app, "Starting...");
+            app.recipients = None;
+            app.running = Some(r);
+            app.ptt_release = Some(release);
+            // SAFETY: a timer on our own window.
+            unsafe { SetTimer(Some(app.hwnd), TIMER_PTT, 40, None) };
+        }
+        Err(e) => {
+            app.ptt.fail(first_line(&e));
+            reply(app, &e);
+        }
+    }
+    refresh(app);
+}
+
+/// Push to talk released: let the recording finish. If the runner is still
+/// in its consent dialogs or connecting, the release is remembered: the
+/// recording stops as soon as the runner reaches its wait and never goes
+/// back to Listening.
+fn ptt_release(app: &mut App) {
+    app.ptt_release = None;
+    // SAFETY: our own timer.
+    unsafe {
+        let _ = KillTimer(Some(app.hwnd), TIMER_PTT);
+    }
+    if app.ptt.release()
+        && let Some(r) = &app.running
+    {
+        r.release();
     }
     refresh(app);
 }
@@ -838,19 +927,7 @@ fn ptt_poll(app: &mut App) {
     if down {
         return;
     }
-    app.ptt_release = None;
-    // SAFETY: our own timer.
-    unsafe {
-        let _ = KillTimer(Some(app.hwnd), TIMER_PTT);
-    }
-    if let State::Heard(text) = app.ptt.release().clone() {
-        // A transcript is only ever task text: the mode stays as selected,
-        // and Drive still asks for the typed word in its dialog.
-        set_text(app.hwnd, ID_TASK, &text);
-        app.ptt.state = State::Idle;
-        send_task(app);
-    }
-    refresh(app);
+    ptt_release(app);
 }
 
 /// Quit always confirms; a running task is stopped first.

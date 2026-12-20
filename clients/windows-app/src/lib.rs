@@ -26,8 +26,8 @@ pub mod voice;
 mod ui;
 
 /// Run the app. `--tray`: start with the icon only (launch at login);
-/// `--fake`: run tasks on the fake backends (nothing on this computer is
-/// captured or touched).
+/// `--fake`: run tasks on the fake backends (no screen is captured and no
+/// input is touched; push to talk still records the microphone).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options::default();
