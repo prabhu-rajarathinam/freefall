@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn urls_and_bare_app_names_are_classified() {
-        assert!(is_url("https://example.com") && is_url("MAILTO:a@b.c") && is_url("http://x"));
+        assert!(is_url("https://example.com") && is_url("MAILTO:someone") && is_url("http://x"));
         assert!(!is_url("Chrome") && !is_url("notepad.exe"));
         assert_eq!(candidates("Chrome"), ["Chrome", "Chrome.exe"]);
         assert_eq!(candidates("chrome.exe"), ["chrome.exe"]);
