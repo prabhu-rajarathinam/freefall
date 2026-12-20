@@ -1077,7 +1077,16 @@ mod tests {
         let (lines, result) = finish(&rx);
         assert_eq!(result, Ok(()), "{lines:?}");
         assert_eq!(lines.iter().filter(|l| *l == LISTENING).count(), 1, "{lines:?}");
-        assert_eq!(*log.lock().unwrap(), ["open", "close"], "the microphone closed");
+        // The Enter waiter may wake before this assertion runs: check the
+        // microphone events on their own.
+        let mic_events: Vec<&str> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|e| *e != "enter-done")
+            .collect();
+        assert_eq!(mic_events, ["open", "close"], "the microphone closed");
         // The Enter thread was still parked when the run ended: the worker
         // signals the release after the run, so the thread exits.
         let deadline = Instant::now() + Duration::from_secs(2);
