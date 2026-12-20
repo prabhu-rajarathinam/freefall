@@ -74,7 +74,8 @@ recipients only, and the answer is not kept, so every real Drive run asks
 again. `--fake` runs post nothing and do not ask. A brain this client or the
 Start menu entry started grants Drive to that Freefall, as the Mac app does;
 a brain started by hand (`freefall-brain.cmd`) grants it only when its config
-sets `drive_allowed = true`. In Private mode, Drive points and keys outside
+sets `drive_allowed = true`, and without it the run stops with that hint. In
+Private mode, Drive points and keys outside
 the target's window are refused. The drive fixes above are tested with fakes
 on any OS and, on the Windows runner, by `tests/e2e_windows.rs`; run them on
 your desktop and report differences.

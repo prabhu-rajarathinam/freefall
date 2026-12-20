@@ -232,7 +232,7 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
-    let created = c.start(Duration::from_secs(5))?;
+    let created = c.start(Duration::from_secs(5)).map_err(|e| drive_refused_hint(a, e))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -302,6 +302,22 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// A brain started by hand (no owner token) refuses a Drive session whose
+/// consent it does not grant (`drive_allowed` is off by default): say how to
+/// allow it instead of only "brain closed the session". Other modes and a
+/// brain this launch started are left as they are.
+pub fn drive_refused_hint(a: &Args, error: String) -> String {
+    if a.mode != Mode::Drive || a.fake || owner::from_env(&a.brain).is_some() {
+        return error;
+    }
+    format!(
+        "{error}\nDrive mode needs the brain this Freefall started (run without --brain and let \
+         Freefall start its own brain, or start Freefall from the Start menu on Windows), or a brain \
+         started by hand that allows it: set drive_allowed = true in the brain's config. Dry-run, \
+         Background and Guide work with any brain."
+    )
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -728,6 +744,24 @@ mod tests {
         assert_eq!(brain.join().unwrap().frames, 0);
         assert_eq!(asked.borrow().len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_brain_that_does_not_grant_drive_says_how_to_allow_it() {
+        let url = "ws://127.0.0.1:8765/v1/session";
+        let closed = "brain closed the session: invalid session.create or missing consent".to_string();
+        let drive = parse_args(&s(&["--mode", "drive", "--text", "hi", "--brain", url])).unwrap();
+        let hinted = drive_refused_hint(&drive, closed.clone());
+        assert!(hinted.starts_with(&closed), "{hinted}");
+        assert!(hinted.contains("drive_allowed = true"), "{hinted}");
+        assert!(hinted.contains("let Freefall start its own brain"), "{hinted}");
+        // Other modes and fake runs are left as they are.
+        for args in [
+            s(&["--text", "hi", "--brain", url]),
+            s(&["--fake", "--mode", "drive", "--text", "hi", "--brain", url]),
+        ] {
+            assert_eq!(drive_refused_hint(&parse_args(&args).unwrap(), closed.clone()), closed);
+        }
     }
 
     #[test]
