@@ -7,9 +7,9 @@
 //!
 //! Everything that decides something is OS-neutral and tested on any OS:
 //! [`mode`] (which modes, the Drive rule), [`hotkey`], [`settings`] (and key
-//! redaction), [`credentials`], [`login`], [`status`], [`voice`], [`brain`]
-//! and [`session`]. The `ui` module is the Win32 window and is compiled on
-//! Windows only.
+//! redaction), [`credentials`], [`login`], [`status`], [`voice`], [`speech`],
+//! [`brain`] and [`session`]. The `ui` module is the Win32 window and is
+//! compiled on Windows only.
 
 pub mod brain;
 pub mod credentials;
@@ -18,6 +18,7 @@ pub mod login;
 pub mod mode;
 pub mod session;
 pub mod settings;
+pub mod speech;
 pub mod status;
 pub mod voice;
 

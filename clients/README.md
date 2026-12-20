@@ -64,7 +64,7 @@ pending. Windows is a preview; report differences on your setup.
 | Modes: dry-run, guide, background, drive | Ships | `freefall-windows --mode`; Drive asks you to type `drive` first, on every run |
 | Voice input (push to talk) | Ships in the terminal client | `freefall-windows --voice` (microphone) or `--voice-file` |
 | Overlay companion (on-screen pointer and drawings) | Pending | |
-| Spoken replies | Pending | |
+| Spoken replies | Ships in the desktop app | Settings > Speak replies (off by default): Windows built-in voices (`System.Speech`), `say:` replies only; Stop or the push-to-talk button/hotkey silences it |
 | Live mode | Pending | |
 | Local speech models (picker in the app) | Pending | |
 | Signed app | Pending | The MSI and both programs are not code-signed yet; the bundled Python is |

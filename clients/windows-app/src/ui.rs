@@ -48,6 +48,7 @@ use crate::credentials::{self, CredentialManager, Store};
 use crate::mode::{self, Ask, MODES, Source};
 use crate::session::{self, Event, Running};
 use crate::settings::{self, KEY_NAMES, STT_CHOICES, Secret, Settings};
+use crate::speech::Speaker;
 use crate::status;
 use crate::voice::{self, PushToTalk, State};
 use crate::{Options, hotkey, login};
@@ -97,6 +98,7 @@ const ID_PRIVATE_APP: i32 = 212;
 const ID_HOTKEY: i32 = 213;
 const ID_BRAIN_URL: i32 = 214;
 const ID_BRAIN_PYTHON: i32 = 215;
+const ID_SPEAK: i32 = 219;
 const ID_SAVE: i32 = 216;
 const ID_SETTINGS_NOTE: i32 = 218;
 
@@ -132,6 +134,10 @@ struct App {
     /// The key (or mouse button) whose release ends this hold.
     ptt_release: Option<u32>,
     hotkey_ok: bool,
+    /// Spoken replies (off unless the setting is on): reads `say:` replies.
+    speech: Speaker,
+    /// Whether a speech problem was already written to the log.
+    speech_noted: bool,
 }
 
 thread_local! {
@@ -275,6 +281,8 @@ pub fn run(options: Options) -> Result<(), String> {
     let hwnd = create_main()?;
     let (events_tx, events_rx) = channel();
     let (brain_tx, brain_rx) = channel();
+    let speech = Speaker::new();
+    speech.set_enabled(settings.speak_replies);
     APP.with(|cell| {
         *cell.borrow_mut() = Some(App {
             hwnd,
@@ -294,6 +302,8 @@ pub fn run(options: Options) -> Result<(), String> {
             ptt: PushToTalk::new(Box::new(voice::Unavailable)),
             ptt_release: None,
             hotkey_ok: false,
+            speech,
+            speech_noted: false,
         })
     });
     // SAFETY: registered once; the tray re-adds its icon when Explorer restarts.
@@ -721,6 +731,14 @@ fn on_worker(app: &mut App) {
                 }
                 if let Some(said) = status::said(&line) {
                     reply(app, said);
+                    // Spoken replies: only `say:` replies are ever spoken.
+                    app.speech.speak(said);
+                    if let Some(why) = app.speech.unavailable()
+                        && !app.speech_noted
+                    {
+                        app.speech_noted = true;
+                        log(app, &format!("speech: {why}"));
+                    }
                 }
                 log(app, &line);
             }
@@ -792,9 +810,12 @@ fn stop(app: &mut App) {
         log(app, "Stop pressed: stopping everything");
     }
     app.ptt.cancel();
+    app.speech.stop();
 }
 
 fn ptt_press(app: &mut App, release: u32) {
+    // The talk shortcut and button silence a spoken reply at once.
+    app.speech.stop();
     let state = app.ptt.press().clone();
     if state == State::Listening {
         app.ptt_release = Some(release);
@@ -1050,7 +1071,7 @@ fn open_settings() {
             160,
             100,
             500,
-            600,
+            640,
             None,
             None,
             None,
@@ -1143,6 +1164,15 @@ fn open_settings() {
         ID_LOGIN,
         [12, y, 460, 22],
     );
+    y += 26;
+    control(
+        hwnd,
+        button,
+        "Speak replies (Windows built-in voice)",
+        tab | BS_AUTOCHECKBOX as u32,
+        ID_SPEAK,
+        [12, y, 460, 22],
+    );
     y += 30;
     control(
         hwnd,
@@ -1200,6 +1230,7 @@ fn fill_settings(app: &App, hwnd: HWND) {
     set_text(hwnd, ID_STT, &s.stt);
     set_checked(hwnd, ID_CONFIRM, s.confirmations);
     set_checked(hwnd, ID_LOGIN, s.launch_at_login);
+    set_checked(hwnd, ID_SPEAK, s.speak_replies);
     set_checked(hwnd, ID_FULL, s.private_app.is_none());
     set_checked(hwnd, ID_PRIVATE, s.private_app.is_some());
     set_text(hwnd, ID_PRIVATE_APP, s.private_app.as_deref().unwrap_or_default());
@@ -1272,6 +1303,7 @@ fn save_settings(hwnd: HWND) {
     s.stt = get_text(hwnd, ID_STT);
     s.confirmations = checked(hwnd, ID_CONFIRM);
     s.launch_at_login = checked(hwnd, ID_LOGIN);
+    s.speak_replies = checked(hwnd, ID_SPEAK);
     s.private_app = if checked(hwnd, ID_PRIVATE) {
         let app = get_text(hwnd, ID_PRIVATE_APP).trim().to_string();
         if app.is_empty() {
@@ -1311,6 +1343,7 @@ fn save_settings(hwnd: HWND) {
         != (&before.provider, &before.stt, &before.brain_url, &before.brain_python);
     with_app(|a| {
         a.settings = s.clone();
+        a.speech.set_enabled(s.speak_replies);
         if mode::available(a.mode, a.settings.private_app.as_deref()).is_err() {
             a.mode = Mode::DryRun;
         }

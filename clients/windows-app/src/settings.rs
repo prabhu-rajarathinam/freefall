@@ -54,6 +54,9 @@ pub struct Settings {
     pub brain_python: String,
     /// How long one task may run, in seconds.
     pub task_seconds: u64,
+    /// Spoken replies: read every `say:` reply aloud with the Windows
+    /// built-in voice. Off by default; missing in older files means off.
+    pub speak_replies: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +72,7 @@ impl Default for Settings {
             brain_url: DEFAULT_BRAIN_URL.into(),
             brain_python: String::new(),
             task_seconds: 120,
+            speak_replies: false,
         }
     }
 }
@@ -228,6 +232,27 @@ mod tests {
         assert_eq!((edited.mode, edited.hotkey.as_str()), (Mode::DryRun, "Alt+Q"));
         std::fs::write(&path, b"{not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn spoken_replies_are_off_by_default_and_round_trip() {
+        assert!(!Settings::default().speak_replies);
+        let path = temp("speak");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // An older settings file has no `speak_replies`: it loads as off.
+        std::fs::write(&path, r#"{"provider":"openai:gpt-5","hotkey":"Alt+Q"}"#).unwrap();
+        let old = Settings::load(&path);
+        assert!(!old.speak_replies);
+        assert_eq!(old.hotkey, "Alt+Q");
+        let on = Settings {
+            speak_replies: true,
+            ..Settings::default()
+        };
+        on.save(&path).unwrap();
+        assert!(Settings::load(&path).speak_replies);
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("\"speak_replies\": true"), "{stored}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

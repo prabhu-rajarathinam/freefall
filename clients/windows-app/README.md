@@ -88,9 +88,10 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
 - Settings live in `%APPDATA%\Freefall\windows-app.json`: the planner
   (`provider:model`, given to the brain as `FREEFALL_PROVIDER`),
   speech-to-text (`FREEFALL_STT`), safety confirmations, launch at login,
-  privacy (full screen or Private with the app's name), the hotkey, the brain
-  address and an optional brain Python. Empty planner or speech-to-text
-  leaves the brain's own config in charge. The file never holds a key.
+  spoken replies (off by default), privacy (full screen or Private with the
+  app's name), the hotkey, the brain address and an optional brain Python.
+  Empty planner or speech-to-text leaves the brain's own config in charge.
+  The file never holds a key.
 - **API keys** are typed into a password field and kept in **Windows
   Credential Manager** as generic credentials named `Freefall/<KEY_NAME>`
   (for example `Freefall/ANTHROPIC_API_KEY`), for this user on this computer.
@@ -116,10 +117,26 @@ behind the `voice::Capture` trait and is not in this build yet (milestone M1
 is built separately): pressing says "voice capture is not in this build yet"
 and records nothing. It never shows "Listening..." without a capture running.
 
+## Spoken replies
+
+Off by default. With **Speak replies** ticked in Settings, every `say:`
+reply from the brain is read aloud as it arrives by the Windows built-in
+voices (`System.Speech` over SAPI, no key and no network) through a hidden
+PowerShell child: no console window appears, and the reply's text goes to
+the child in an environment variable, never on a command line. A new reply
+stops the one still being spoken and speaks itself. Stop (window or tray)
+and holding the push-to-talk button or hotkey silence it at once. Only
+`say:` replies are spoken: consent dialogs never are, and text that looks
+like a key or a secret is refused rather than read. If the voice is missing
+or fails, the log says why once and the app keeps running. The module is
+`src/speech.rs`; the Windows voice needs a desktop session with an audio
+output device.
+
 ## Still missing compared with the macOS app
 
 - Voice: microphone capture and speech-to-text (wire an M1 implementation of
-  `voice::Capture` into `ui.rs`), spoken replies (SAPI `SpVoice`), Live mode.
+  `voice::Capture` into `ui.rs`), Live mode. Spoken replies use the Windows
+  built-in voice only: there is no cloud voice and no Settings voice picker.
 - Interim status: replies (`say:`) and results show when a task ends (the
   shared runner reports them then); streaming the brain's interim text needs
   a runner hook.
