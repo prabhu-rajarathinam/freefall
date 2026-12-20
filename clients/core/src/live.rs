@@ -36,7 +36,7 @@ pub const DEFAULT_FPS: f64 = 1.0;
 /// The slowest and fastest frame rates a brain can ask for here. A rate of 0
 /// or a wild value never stops frames forever or floods the connection.
 pub const MIN_FPS: f64 = 0.1;
-pub const MAX_FPS: f64 = 10.0;
+pub const MAX_FPS: f64 = 30.0;
 /// The longest visible transcript line in the window.
 pub const MAX_LINE_CHARS: usize = 120;
 

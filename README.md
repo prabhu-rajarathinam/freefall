@@ -236,7 +236,7 @@ freefall notes remove Mail                                             # or: fre
 
 ## Live mode (preview)
 
-Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
+Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (for Gemini Live, changed frames are sent at up to 25 frames per second; other providers keep their own pace, and fewer frames go out when the screen is idle) and acts through tool calls while you are still speaking. Google's API may throttle video sent faster than its own limit. It is separate from the `--live` flag, which only turns off dry-run.
 
 - **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same gate as the rest of Freefall: confirmation for sends, deletes, payments and credentials, the Dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.

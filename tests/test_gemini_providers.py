@@ -629,7 +629,7 @@ def test_live_stream_audio_frames_rate_limit_and_transcription():
         )
         with patch("freefall.providers.gemini_live.connect") as mock_connect:
             mock_connect.return_value.__aenter__.return_value = ws
-            # Pass 3 frames with pace_images=False at identical clock time -> 1 sent, 2 dropped (<= 1 fps).
+            # Pass 3 frames with pace_images=False at identical clock time -> 1 sent, 2 dropped (rate cap).
             out = [
                 delta
                 async for delta in provider.stream(
@@ -662,7 +662,7 @@ def test_live_stream_audio_frames_rate_limit_and_transcription():
     assert sent[4]["realtimeInput"] == {"audioStreamEnd": True}
 
 
-def test_live_frame_rate_cap_allows_after_one_second():
+def test_live_frame_rate_cap_allows_after_min_interval():
     clock = FakeClock(50.0)
     ws = AsyncMock()
     ws.recv.side_effect = [json.dumps({"setupComplete": {}})]
@@ -673,9 +673,9 @@ def test_live_frame_rate_cap_allows_after_one_second():
             mock_connect.return_value.__aenter__.return_value = ws
             async with provider.open_session() as session:
                 assert await session.send_frame(FRAME_1280) is True
-                clock.advance(0.4)
+                clock.advance(0.02)  # under the 40 ms slot at 25 fps
                 assert await session.send_frame(FRAME_1280) is False
-                clock.advance(0.6)  # total 1.0s elapsed
+                clock.advance(0.02)  # total 0.04 s elapsed: next slot
                 assert await session.send_frame(FRAME_1440) is True
                 assert session.state.frames_sent == 2
                 assert session.state.frames_dropped_rate_limit == 1

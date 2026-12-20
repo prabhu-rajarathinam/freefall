@@ -2,7 +2,7 @@
 
 Audio and video go in through `realtimeInput`, function calls come back as
 `toolCall` and are answered with `toolResponse`. Built on
-`providers.gemini_live.GeminiLiveSession`, which handles the 1 fps video cap,
+`providers.gemini_live.GeminiLiveSession`, which handles the video frame cap,
 context window compression (past the 2-minute audio+video cap) and session
 resumption (past the 10-minute socket cap and the 120 s idle close).
 """
@@ -49,10 +49,11 @@ def usage_from(meta: dict[str, Any]) -> Usage:
 
 
 class GeminiLiveBackend:
-    max_fps = 1.0
-    # Gemini Live accepts at most 1 frame per second (docs/providers-gemini.md);
-    # faster frames are dropped by the session, so no faster burst after an act.
-    burst_fps = 1.0
+    # 25 fps (user request): the session paces changed frames up to this rate.
+    # Google's API may throttle or reject video faster than its own 1 fps
+    # limit; such errors come back as Live errors instead of silent drops.
+    max_fps = 25.0
+    burst_fps = 25.0
     audio_rate = 16_000  # native rate; the API also resamples other rates
     prefers_crops = False  # frames are a video stream: keep them whole
 

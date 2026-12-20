@@ -111,7 +111,7 @@ def test_a_held_frame_is_never_sent_even_in_the_burst(monkeypatch):
 
 
 def test_burst_rates_stay_within_each_api():
-    assert GeminiLiveBackend.burst_fps <= GeminiLiveBackend.max_fps == 1.0  # Gemini's 1 fps cap
+    assert GeminiLiveBackend.burst_fps <= GeminiLiveBackend.max_fps == 25.0  # raised to 25 fps
     assert 2.0 <= OpenAIRealtimeBackend.burst_fps <= 3.0
     assert 2.0 <= FakeLiveBackend.burst_fps <= 3.0
     agent = LiveAgent(Mock(), FakeLiveBackend(), None, None)

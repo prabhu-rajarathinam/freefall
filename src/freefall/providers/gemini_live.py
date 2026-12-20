@@ -1,7 +1,7 @@
 """Google Gemini Live API provider (bidirectional WebSocket).
 
 Streams raw 16 kHz mono PCM16LE mic audio chunks and change-gated JPEG screen
-frames (strictly capped at <= 1 fps) over `BidiGenerateContent`, yields text
+frames (capped at <= 25 fps; the API may throttle faster video) over `BidiGenerateContent`, yields text
 deltas as they arrive (via `outputAudioTranscription` for native-audio models
 like `gemini-4-live`, plus any non-thought text parts), supports VAD and
 explicit client barge-in cancellation, and configures both
@@ -33,7 +33,10 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 # What a turn with images and no prompt asks.
 DEFAULT_PROMPT = "Describe what is on screen and suggest the next step."
 DEFAULT_AUDIO_SAMPLE_RATE = 16_000
-MAX_VIDEO_FPS = 1.0
+# Raised from the old 1 fps pace to 25 fps (user request). Frames that arrive
+# faster than this are still dropped; Google's API may throttle or reject
+# video sent faster than its own limit, which surfaces as a provider error.
+MAX_VIDEO_FPS = 25.0
 RESUMPTION_HANDLE_TTL_S = 2 * 60 * 60  # 2 hours per Gemini Live API docs
 DEFAULT_RECV_TIMEOUT_S = 60.0
 
@@ -201,7 +204,7 @@ class LiveSessionState:
 
 
 class GeminiLiveSession:
-    """Managed persistent Gemini Live WebSocket session with 1 fps cap,
+    """Managed persistent Gemini Live WebSocket session with the 25 fps cap,
     barge-in cancel, context compression, and automatic session resumption.
     """
 
@@ -416,10 +419,10 @@ class GeminiLiveSession:
         await self._send_json({"realtimeInput": {"audioStreamEnd": True}})
 
     async def send_frame(self, frame: Frame, *, wait: bool = False) -> bool:
-        """Send a JPEG screen frame, enforcing Gemini Live's <= 1 fps cap.
+        """Send a JPEG screen frame, enforcing the <= 25 fps cap.
 
         Returns True if the frame was sent, False if dropped due to rate cap.
-        When `wait=True`, sleeps until the next 1 fps slot instead of dropping.
+        When `wait=True`, sleeps until the next allowed slot instead of dropping.
         """
         min_interval = self.config.clamped_min_frame_interval()
         now = self._clock()
@@ -695,7 +698,7 @@ class GeminiLiveProvider:
         frames: AsyncIterator[Frame] | None = None,
         pace_images: bool | None = None,
     ) -> AsyncIterator[str]:
-        """Run one Live turn: send screen frames (<= 1 fps), messages, and optional
+        """Run one Live turn: send screen frames (<= 25 fps), messages, and optional
         mic PCM audio chunks, yielding text deltas as soon as they arrive.
         """
         if not self._key:
