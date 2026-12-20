@@ -19,6 +19,7 @@
 //! every handle.
 
 /// Scale a `0xAARRGGBB` colour's alpha by `alpha` (clamped to 0..=1).
+#[cfg(any(windows, test))]
 fn argb(color: u32, alpha: f32) -> u32 {
     let a = (((color >> 24) & 0xff) as f32 * alpha.clamp(0.0, 1.0)).round() as u32;
     (a.min(255) << 24) | (color & 0x00ff_ffff)

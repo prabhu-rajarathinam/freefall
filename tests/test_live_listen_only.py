@@ -138,9 +138,7 @@ def test_entering_listening_only_cancels_a_pending_tool_call():
                 raise
 
         s.live_act = slow_act
-        await agent._on_event(
-            LiveEvent("tool_call", call_id="slow", name="act", args={"lines": ["press enter"]})
-        )
+        await agent._on_event(LiveEvent("tool_call", call_id="slow", name="act", args={"lines": ["press enter"]}))
         await asyncio.wait_for(started.wait(), 2)
         await agent._on_event(LiveEvent("transcript_in", text="listening only", final=True))
         await asyncio.wait_for(finished.wait(), 2)
@@ -169,25 +167,20 @@ def test_leaving_listening_only_resumes_tools_voice_and_replies():
         await agent._on_event(LiveEvent("transcript_in", text="You can act again.", final=True))
         assert agent.listen_only is False
         events = sent_events(s)
-        assert any(
-            e["type"] == "live.transcript" and e["data"]["text"] == LISTEN_ONLY_OFF_ACK for e in events
-        )
+        assert any(e["type"] == "live.transcript" and e["data"]["text"] == LISTEN_ONLY_OFF_ACK for e in events)
 
         # Normal replies and voice flow again.
         await agent._on_event(LiveEvent("transcript_out", text="On it."))
         await agent._on_event(LiveEvent("audio_out", audio=b"\x01\x00" * 240))
         await agent._on_event(LiveEvent("turn_complete"))
         assert any(
-            e["type"] == "live.transcript"
-            and e["data"] == {"role": "agent", "text": "On it.", "final": True}
+            e["type"] == "live.transcript" and e["data"] == {"role": "agent", "text": "On it.", "final": True}
             for e in sent_events(s)
         )
         assert sent_media(s), "audio_out reaches the client again"
 
         # Tool calls run again.
-        await agent._on_event(
-            LiveEvent("tool_call", call_id="c2", name="act", args={"lines": ["press enter"]})
-        )
+        await agent._on_event(LiveEvent("tool_call", call_id="c2", name="act", args={"lines": ["press enter"]}))
         await settle(agent)
         act.assert_awaited_once_with(["press enter"])
         assert ("act", {"ok": True, "done": ["press enter (ok)"]}) in backend.results

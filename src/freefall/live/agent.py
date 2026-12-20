@@ -254,6 +254,9 @@ def act_failed(status: str) -> bool:
 
 
 class LiveAgent:
+    # Default for instances built without __init__ (tests): normal acting mode.
+    listen_only = False
+
     def __init__(
         self,
         session,
