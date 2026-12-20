@@ -243,6 +243,7 @@ fn xvfb_end_to_end() {
             confirm: None,
             confirmations: None,
             draw: None,
+            open: None,
             live: None,
             on_live: None,
         };

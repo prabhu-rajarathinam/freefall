@@ -104,6 +104,12 @@ mode, Drive points and keys outside the target's window are refused. The
 drive fixes above are tested with fakes on any OS and, on the Windows runner,
 by `tests/e2e_windows.rs`; run them on your desktop and report differences.
 
+`open "..."` lines (an app name such as `Chrome`, a folder, a web address or
+`mailto:`) go through the Windows shell (`ShellExecuteW`) outside Dry-run:
+Drive brings the window forward, Background asks for `SW_SHOWNOACTIVATE`, and
+Private mode refuses any app other than the bound one. A bare app name is also
+tried with `.exe` (App Paths). Dry-run only plans the line.
+
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
 Shift+Delete and checks other combos for risk, and typed text goes through

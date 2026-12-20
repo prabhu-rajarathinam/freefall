@@ -32,7 +32,7 @@ use crate::live::{self, LiveControls, LiveUpdate};
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, DrawSink, UserMonitor, VoiceSink};
+use crate::session::{ANOTHER_FREEFALL, AppOpener, Client, ClientConfig, ConfirmAsk, DrawSink, UserMonitor, VoiceSink};
 use crate::transport::{Transport, WsTransport};
 use crate::voice;
 
@@ -247,6 +247,10 @@ pub struct RunHooks {
     /// events and draw lines reach the sink. None (the headless clients): no
     /// `draw` capability; draw lines are acknowledged as no-ops.
     pub draw: Option<DrawSink>,
+    /// Opens an app, folder or web address for `open` lines outside Dry-run.
+    /// Some on Windows (the shell); None (tests, other OSes): refused as
+    /// "cannot open apps or folders yet".
+    pub open: Option<AppOpener>,
     /// Live mode's devices and controls. None (the headless CLI's `--live`):
     /// no microphone, no speaker (Live sees the screen but does not hear you,
     /// as the README says), no Stop or mute switches. Only read for `--live`.
@@ -364,6 +368,7 @@ impl RunHooks {
             confirm: None,
             confirmations: None,
             draw: None,
+            open: None,
             live: None,
             on_live: None,
         }
@@ -599,6 +604,9 @@ pub fn run_with_output(
     c.set_user_monitor(std::mem::replace(&mut hooks.user_events, Box::new(Vec::new)));
     if let Some(draw) = hooks.draw.take() {
         c.set_draw_sink(draw);
+    }
+    if let Some(open) = hooks.open.take() {
+        c.set_opener(open);
     }
     let created = c
         .start(Duration::from_secs(5))

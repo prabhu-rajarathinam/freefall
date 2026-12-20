@@ -499,6 +499,7 @@ fn run(
         confirm: Some(ask_confirm),
         confirmations,
         draw,
+        open: desktop_open(),
         live,
         on_live,
     };
@@ -510,6 +511,17 @@ fn run(
     // thread waiting on it exits instead of staying parked after every run.
     release.signal();
     result
+}
+
+/// The Windows shell opener for `open "..."` lines outside Dry-run.
+#[cfg(windows)]
+fn desktop_open() -> Option<freefall_client_core::session::AppOpener> {
+    Some(Box::new(freefall_windows::win::open::open))
+}
+
+#[cfg(not(windows))]
+fn desktop_open() -> Option<freefall_client_core::session::AppOpener> {
+    None
 }
 
 /// The session's user monitor: the OS monitor, started on first use, plus

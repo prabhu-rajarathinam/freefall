@@ -28,6 +28,12 @@ use crate::transport::{Incoming, Transport};
 /// unset and keep [`ConfirmPolicy`] (Deny by default).
 pub type ConfirmAsk = Box<dyn FnMut(&ConfirmRequest) -> bool + Send>;
 
+/// Opens an app, folder or web address for an `open "..."` line in an acting
+/// mode (Drive, Background): the Windows backend runs it through the shell.
+/// The name and the session mode are passed; the client still checks Private
+/// mode against the bound app and Dry-run never calls it.
+pub type AppOpener = Box<dyn FnMut(&str, Mode) -> Result<String, String> + Send>;
+
 pub struct ClientConfig {
     /// `client` in session.create, e.g. "freefall-windows/0.2".
     pub client_name: String,
@@ -212,6 +218,9 @@ pub struct Client<T: Transport> {
     /// Where the Live model's voice (`VoiceOut` frames) plays. Only installed
     /// when Live was asked to speak; cleared on barge-in and when Live ends.
     voice_sink: Option<Box<dyn VoiceSink>>,
+    /// Opens apps, folders and web addresses for `open` lines (Windows shell).
+    /// None: this client cannot open them yet.
+    opener: Option<AppOpener>,
 }
 
 impl<T: Transport> Client<T> {
@@ -246,7 +255,14 @@ impl<T: Transport> Client<T> {
             has_ink: false,
             live: LiveSession::default(),
             voice_sink: None,
+            opener: None,
         }
+    }
+
+    /// Install the `open` backend of an OS client (None leaves `open` lines
+    /// refused outside Dry-run).
+    pub fn set_opener(&mut self, opener: AppOpener) {
+        self.opener = Some(opener);
     }
 
     /// Install the speaker for the Live model's voice (`VoiceOut` frames,
@@ -1032,7 +1048,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -1041,6 +1057,11 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+        }
+        let mode = self.cfg.mode;
+        if let Some(opener) = self.opener.as_mut() {
+            let via = opener(name, mode)?;
+            return Ok(json!({ "via": via, "opened": name }));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

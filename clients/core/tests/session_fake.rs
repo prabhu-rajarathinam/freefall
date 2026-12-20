@@ -939,6 +939,38 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
 }
 
 #[test]
+fn an_installed_opener_opens_apps_in_acting_modes_and_never_in_dry_run() {
+    type Opened = std::sync::Arc<std::sync::Mutex<Vec<(String, Mode)>>>;
+    let calls: Opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    c.cfg.drive_consent = true;
+    c.set_opener(Box::new(move |name, mode| {
+        log.lock().unwrap().push((name.to_string(), mode));
+        Ok("shell-open".into())
+    }));
+    let line = json!([{"cmd_id": "c1", "line": "open \"Chrome\"", "frame_seq": 1, "mode": "drive"}]);
+    let r = command(&mut brain, &mut c, line);
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"], json!({"via": "shell-open", "opened": "Chrome"}));
+    assert_eq!(*calls.lock().unwrap(), [("Chrome".to_string(), Mode::Drive)]);
+    assert!(h.posted.borrow().is_empty(), "open posts no input events");
+
+    // Dry-run never calls the opener.
+    let dry_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dry_log = dry_calls.clone();
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    c.set_opener(Box::new(move |_, _| {
+        dry_log.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("shell-open".into())
+    }));
+    let line = json!([{"cmd_id": "c1", "line": "open \"Chrome\"", "frame_seq": 1, "mode": "dry-run"}]);
+    let r = command(&mut brain, &mut c, line);
+    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
+    assert_eq!(dry_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
 fn client_state_never_names_another_app() {
     let (mut c, mut brain, _) = session(Mode::DryRun, true);
     let other = TargetBinding { pid: 7, start_time: 7 };

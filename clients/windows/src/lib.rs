@@ -164,6 +164,8 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         confirmations: None,
         // The CLI has no overlay window: it does not advertise `draw`.
         draw: None,
+        // `open "..."` lines outside Dry-run go through the Windows shell.
+        open: Some(Box::new(win::open::open)),
         // Headless Live: `--live` sees the screen only (no microphone, no
         // speaker), as the README says; the desktop app hooks both.
         live: None,
@@ -184,6 +186,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         confirm: None,
         confirmations: None,
         draw: None,
+        open: None,
         live: None,
         on_live: None,
     };
