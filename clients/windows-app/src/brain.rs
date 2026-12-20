@@ -145,15 +145,17 @@ pub fn command(python: &Path, addr: std::net::SocketAddr, token: &str, env: &[(S
 }
 
 /// A console Python started from a windowed app would open a console window.
+/// The speech-model commands ([`crate::stt`]) run the same Python and use this
+/// too.
 #[cfg(windows)]
-fn no_console(cmd: &mut Command) {
+pub(crate) fn no_console(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn no_console(_: &mut Command) {}
+pub(crate) fn no_console(_: &mut Command) {}
 
 #[cfg(test)]
 mod tests {

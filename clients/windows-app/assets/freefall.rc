@@ -1,0 +1,5 @@
+// The executable's own icon (Explorer, shortcuts, taskbar pins).
+// build.rs compiles this with windres (GNU targets) or rc.exe (MSVC) when one
+// is installed and links the result into freefall-windows-app.exe. The app
+// also loads the same .ico at run time for its windows and tray icon.
+1 ICON "freefall.ico"

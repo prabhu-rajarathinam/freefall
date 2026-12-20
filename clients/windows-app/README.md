@@ -21,9 +21,10 @@ cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows-app
 ```
 
 The decision code (modes, the Drive rule, hotkey parsing, settings and key
-redaction, status text, push-to-talk states, the brain plan, the task
-session, and the Guide ink model of `src/overlay.rs`) is OS-neutral and
-tested on any OS; the Win32 windows (`src/ui.rs` and the overlay window in
+redaction, status text, push-to-talk states, the local speech-model catalog
+and operations of `src/stt.rs`, the ICO parsing of `src/icon.rs`, the brain
+plan, the task session, and the Guide ink model of `src/overlay.rs`) is
+OS-neutral and tested on any OS; the Win32 windows (`src/ui.rs` and the overlay window in
 `src/overlay.rs`) compile on Windows only. On other OSes the binary says it is
 a Windows app. A second start shows the running app's window instead of
 starting another.
@@ -33,7 +34,8 @@ starting another.
 - **Tray icon** with a menu: Show Freefall, the mode (Dry-run, Background,
   Guide, Drive), Stop, Settings, Quit. Left click shows or hides the window.
   The tooltip carries the status. Quit always asks; a running task is stopped
-  first, and the brain the app started stops with it.
+  first, and the brain the app started stops with it. The tray, taskbar,
+  window and dialog icons are Freefall's own (see App icon below).
 - **Task window** (bottom right, above the tray): status (disconnected,
   starting, ready, running), what a run shares and with whom (full screen or
   only the Private app's windows, the brain's address, the hosted services
@@ -107,7 +109,8 @@ The consent steps are the CLI's own (`consent::Gate`), shown as dialogs:
 
 - Settings live in `%APPDATA%\Freefall\windows-app.json`: the planner
   (`provider:model`, given to the brain as `FREEFALL_PROVIDER`),
-  speech-to-text (`FREEFALL_STT`), safety confirmations (on by default; off
+  speech-to-text (`FREEFALL_STT`; typed, or set by **Use** in the local
+  speech models panel on the right of Settings), safety confirmations (on by default; off
   tells the brain this app started `confirmations: false`, and quit and close
   shortcuts still ask), launch at login, spoken replies (off by default),
   privacy (full screen or Private with the app's name), the hotkey, the brain
@@ -173,12 +176,83 @@ thread and in the selected mode:
 Speech-to-text must be named for the brain the app starts: the app runs the
 bundled brain with `serve --only-named-hosted`, so hosted speech-to-text is
 off until you set **Speech-to-text** in Settings (`FREEFALL_STT`, for
-example `openai:gpt-4o-mini-transcribe` with its key saved) or `stt` in the
+example `openai:gpt-4o-mini-transcribe` with its key saved, or a local model
+such as `parakeet:v3` from the speech panel below) or `stt` in the
 brain's config; otherwise the brain refuses the audio and the button shows
 its error. The microphone is opened only after the recipients accepted and
 closes on release (WASAPI shared mode, default recording device). If
 Windows blocks it, turn on "Let desktop apps access your microphone" in
 Settings > Privacy & security > Microphone.
+
+## Local speech models
+
+The right column of the Settings window is the speech panel, the Windows
+equivalent of the macOS app's Settings > Voice model picker:
+
+- It shows the current **Speech-to-text now** value (the `stt` setting, given
+  to the brain the app starts as `FREEFALL_STT`; "the brain's own setting"
+  when empty) and a line about the on-device runtime, which either says
+  on-device speech is available or repeats the brain's own reason why it
+  cannot run here.
+- It lists the brain's four on-device models in the brain's order:
+  `parakeet:v3` (670 MB, recommended, 25 European languages),
+  `canary:180m-flash` (580 MB, English/French/German/Spanish), `whisper:small`
+  (250 MB, 99 languages, weaker on short utterances) and `whisper:turbo`
+  (1.1 GB, 99 languages, largest and slowest), each marked **installed** or
+  **not installed**, with **Install**, **Remove** and **Use** buttons.
+- **The brain does the work.** The app never downloads or hashes anything
+  itself: it runs the brain's own CLI, `python -I -B -m freefall.cli
+  speech-model status | install <spec> | remove <spec>` (`freefall speech-model
+  ...` from the command line), with the same Python it starts the brain with:
+  the brain Python named in Settings when it exists, else the bundled
+  `brain\python\python.exe` next to the app's `bin\` folder. The arguments
+  are fixed words plus a catalog spec from `src/stt.rs`, passed as an argv
+  list, never through a shell, so nothing typed by the user can reach them.
+- **Install / Remove / Use.** Install downloads the model through the brain
+  (progress shows as a percent in the status line and button and is written
+  to the window log only as a start line and a result line), Remove deletes
+  its files, and each refreshes the installed status afterwards. Use writes
+  the model's spec (`parakeet:v3`) to the `stt` setting, saves the settings
+  file, fills the Speech-to-text field, and restarts the brain the app
+  started so it receives `FREEFALL_STT` (Use does not need a command and is
+  offered only when the model is ready and not already the setting).
+- **No blocking, one at a time.** Commands run on a worker thread with
+  `CREATE_NO_WINDOW` (no console flashes), stdin closed, on the same Python
+  resolution as the brain. One command runs at a time: while it runs every
+  model button is off and the running model's button says `Installing...` or
+  `Removing...`; the check when Settings opens is also a command. Results
+  are reported to the window thread through a channel and `WM_STT`, logged
+  as `speech-model: ...` lines in the task window's log, and the cached
+  status is refreshed after every install and remove. The check also runs
+  when Settings opens, so models installed or removed from a terminal show
+  up.
+- **Errors are the brain's own words.** If the brain Python is missing, the
+  status line says so. If Python cannot import the brain, the last line of
+  its stderr (for example `ModuleNotFoundError: No module named 'freefall'`)
+  is shown. If the runtime is missing (`needs-runtime`: the `local-stt`
+  extra is not installed) or the Python is not 3.12/3.13 (`unavailable`),
+  the status line shows the brain's explanation and Install shows the same
+  reason as the CLI's `error ...` line. Messages are shortened to one line
+  of at most 240 characters (the brain's runtime messages fit whole).
+
+What is installed is decided by `speech-model status` (`<spec> ready` or
+`missing`), so when the runtime is missing the CLI reports no model as ready
+and the panel marks all four **not installed**, even if files are on disk;
+Remove is then off. Model files live where the brain keeps them
+(`%USERPROFILE%\.freefall\models`, or `FREEFALL_MODELS_DIR`); removing a
+model the running brain has loaded can fail with the brain's "Cannot remove
+the speech model" error, shown plainly.
+
+**Limit today:** the Windows MSI's bundled Python uses
+`scripts\brain-lock-windows.txt`, which does not include the `local-stt`
+extra yet, so with the bundled brain the panel's status line shows the
+brain's `needs-runtime` message and Install fails with that same message
+(nothing is downloaded). Point **Brain Python** in Settings at a Python
+3.12/3.13 with the brain and `.[local-stt]` installed to install, remove and
+use models from the app; the same panel then drives that Python. The pure
+logic (catalog, setting mapping, status/install/remove parsing, error
+shortening, the operation state machine and button states) is in
+`src/stt.rs` and tested on any OS; the Win32 glue is in `src/ui.rs`.
 
 ## Spoken replies
 
@@ -261,6 +335,33 @@ weaken Guide's refusal of acting commands).
   styles, that clicks pass through, and that a TTL drawing fades and hides
   itself. They never move the pointer or send input.
 
+## App icon
+
+`assets/freefall.ico` (256, 48, 32 and 16 px images, 31 KB) is the same
+artwork as the macOS `AppIcon.icns`: the brand Drop mark with its tilted
+highlight and warm glow on a midnight rounded square. It is generated by
+`assets/make_icon.py` (Pillow, dev-time only) and committed; rebuild it with
+`python clients/windows-app/assets/make_icon.py`.
+
+- **At run time** `src/icon.rs` compiles the `.ico` into the program with
+  `include_bytes!`, parses the ICO directory (pure code, tested on any OS)
+  and on Windows makes two HICONs with `CreateIconFromResourceEx` (large and
+  small, picked for the system's `SM_CXICON`/`SM_CXSMICON` sizes from the
+  embedded 16/32/48/256 entries). They are the window class icons, are set
+  on the task window, Settings window, Drive prompt and confirmation dialog
+  with `WM_SETICON`, and the small one is the notification-area (tray) icon.
+  If Windows refuses them the app falls back to the stock icon.
+- **The executable's own icon** (what Explorer, shortcuts and taskbar pins
+  show for `freefall-windows-app.exe`) is embedded by `build.rs` from
+  `assets/freefall.rc` + `assets/freefall.ico` using `windres` for GNU
+  targets or `rc.exe` for MSVC, when that tool is found on `PATH` (or named
+  by `WINDRES` / `RC`). A tool that runs and fails stops the build with its
+  message. When no resource compiler is found the build only warns, the
+  runtime icons above still work, and the `.exe` file icon stays the stock
+  one until the program is rebuilt where `windres` or `rc.exe` is available
+  (or a packaging step embeds `assets/freefall.ico`). No new crate and no
+  prebuilt object file is involved.
+
 ## Still missing compared with the macOS app
 
 - Live mode. Spoken replies use the Windows built-in voice only: there is no
@@ -268,11 +369,11 @@ weaken Guide's refusal of acting commands).
 - Command results and log lines show when a task ends (the shared runner
   reports them then); replies (`say:`) stream as they arrive.
 - Follow-up turns in one session (each Send is one session, as the CLI's
-  `--text`), task history, an app icon of its own (the stock application icon
-  is used), code signing, and Private-mode app picking from a list.
-- A local speech models picker in the app (the Settings field passes any
-  `FREEFALL_STT` value to the brain; local models are configured in the
-  brain, not picked here).
+  `--text`), task history, code signing, and Private-mode app picking from a
+  list.
+- A `local-stt` extra in the Windows MSI's bundled Python: the speech panel
+  exists and drives any brain Python that has it, but the bundled brain
+  currently reports `needs-runtime` (see Local speech models).
 - Overlay companion features beyond the ink above: text labels, cards, the
   written answer card, numbered steps, ellipse, erase, `#N` drawings that
   follow an element (except the `point #N` marker ring), a companion pointer,

@@ -51,12 +51,14 @@ use windows::core::{PCWSTR, w};
 use crate::brain::Brain;
 use crate::confirm;
 use crate::credentials::{self, CredentialManager, Store};
+use crate::icon;
 use crate::mode::{self, Ask, MODES, Source};
 use crate::overlay::{DrawUpdate, Drawing, Ink, Overlay};
 use crate::session::{self, Event, Running};
 use crate::settings::{self, KEY_NAMES, STT_CHOICES, Secret, Settings};
 use crate::speech::Speaker;
 use crate::status;
+use crate::stt;
 use crate::voice::{self, Hold};
 use crate::{Options, hotkey, login};
 
@@ -64,6 +66,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_WORKER: u32 = WM_APP + 2;
 const WM_BRAIN: u32 = WM_APP + 3;
 const WM_SHOW_APP: u32 = WM_APP + 4;
+const WM_STT: u32 = WM_APP + 5;
 
 const MAIN_CLASS: PCWSTR = w!("FreefallWindowsApp");
 const SETTINGS_CLASS: PCWSTR = w!("FreefallWindowsAppSettings");
@@ -110,6 +113,16 @@ const ID_SPEAK: i32 = 219;
 const ID_CONFIRM_WARN: i32 = 220;
 const ID_SAVE: i32 = 216;
 const ID_SETTINGS_NOTE: i32 = 218;
+// The speech panel in Settings (right column): the current stt value, the
+// runtime line, the operation line, and per catalog model its state label
+// and Install / Remove / Use buttons (id + index).
+const ID_STT_CURRENT: i32 = 220;
+const ID_STT_STATE: i32 = 221;
+const ID_STT_OP: i32 = 222;
+const ID_MODEL_STATE: i32 = 230;
+const ID_MODEL_INSTALL: i32 = 240;
+const ID_MODEL_REMOVE: i32 = 250;
+const ID_MODEL_USE: i32 = 260;
 
 const ID_PROMPT_EDIT: i32 = 301;
 
@@ -165,6 +178,21 @@ struct App {
     drawing: Drawing,
     /// Whether an overlay error was already written to the log.
     overlay_noted: bool,
+    /// Local speech models: the one `speech-model` command that may run at a
+    /// time, the cached result of the last `speech-model status` (None until
+    /// the first check finishes), and the channel its worker reports on.
+    stt_ops: stt::Ops,
+    stt_status: Option<Result<stt::Status, String>>,
+    stt_tx: Sender<SttMsg>,
+    stt_rx: Receiver<SttMsg>,
+}
+
+/// What the speech-model worker reports to the window thread.
+enum SttMsg {
+    /// An install's `progress 0.42` line, as a percent.
+    Progress(u8),
+    /// The command ended (with the refreshed status for an install/remove).
+    Done(stt::Finished),
 }
 
 /// A brain confirmation waiting for the user: its dialog window, its
@@ -439,6 +467,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let hwnd = create_main()?;
     let (events_tx, events_rx) = channel();
     let (brain_tx, brain_rx) = channel();
+    let (stt_tx, stt_rx) = channel();
     let speech = Speaker::new();
     speech.set_enabled(settings.speak_replies);
     // The overlay window is created hidden on this (the UI) thread. If Windows
@@ -472,6 +501,10 @@ pub fn run(options: Options) -> Result<(), String> {
             overlay,
             drawing: Drawing::new(),
             overlay_noted: false,
+            stt_ops: stt::Ops::new(),
+            stt_status: None,
+            stt_tx,
+            stt_rx,
         })
     });
     if let Some(e) = overlay_error {
@@ -533,7 +566,14 @@ fn pump() {
     }
 }
 
+/// The stock application icon, for when Windows refused the embedded one.
+fn stock_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    // SAFETY: a stock icon.
+    unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }
+}
+
 fn register_class(name: PCWSTR, proc_: windows::Win32::UI::WindowsAndMessaging::WNDPROC) -> Result<(), String> {
+    let big = icon::icons().big;
     // SAFETY: registers a class for windows of this process.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|e| e.message())?;
@@ -542,7 +582,7 @@ fn register_class(name: PCWSTR, proc_: windows::Win32::UI::WindowsAndMessaging::
             hInstance: instance.into(),
             lpszClassName: name,
             hCursor: LoadCursorW(None, IDC_ARROW).map_err(|e| e.message())?,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: if big.0.is_null() { stock_icon() } else { big },
             hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
             ..Default::default()
         };
@@ -585,6 +625,7 @@ fn create_main() -> Result<HWND, String> {
         )
         .map_err(|e| format!("cannot create the Freefall window: {}", e.message()))?
     };
+    icon::apply_window_icons(hwnd);
     let edit = w!("EDIT");
     let button = w!("BUTTON");
     let label = w!("STATIC");
@@ -684,8 +725,12 @@ fn tray(hwnd: HWND, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, tip:
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        // SAFETY: a stock icon.
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        // The app's small icon from the embedded .ico, or the stock icon when
+        // Windows refused it.
+        hIcon: {
+            let tray = icon::icons().tray;
+            if tray.0.is_null() { stock_icon() } else { tray }
+        },
         ..Default::default()
     };
     for (slot, c) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
@@ -1261,6 +1306,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             show(hwnd);
             LRESULT(0)
         }
+        WM_STT => {
+            with_app(on_stt);
+            LRESULT(0)
+        }
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
             with_app(|a| {
                 if let Ok(k) = hotkey::parse(&a.settings.hotkey) {
@@ -1345,6 +1394,29 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
 
 // ---------------------------------------------------------------- settings
 
+/// Where to open a `width` x `height` window: centered in the work area (the
+/// screen without the taskbar), never off its top-left corner.
+fn centered(width: i32, height: i32) -> (i32, i32) {
+    // SAFETY: reads the work area; out stays zero when the call fails.
+    let mut area = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut area as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if !ok || area.right <= area.left || area.bottom <= area.top {
+        return (100, 100);
+    }
+    (
+        (area.left + ((area.right - area.left) - width).max(0) / 2).max(area.left),
+        (area.top + ((area.bottom - area.top) - height).max(0) / 2).max(area.top),
+    )
+}
+
 fn open_settings() {
     let existing = SETTINGS_HWND.with(Cell::get);
     if existing != 0 {
@@ -1354,6 +1426,10 @@ fn open_settings() {
     if register_class(SETTINGS_CLASS, Some(settings_proc)).is_err() {
         return;
     }
+    // Two columns: the brain, keys and privacy on the left; speech on the
+    // right, with the four local speech models.
+    let (width, height) = (960, 640);
+    let (x, y) = centered(width, height);
     // SAFETY: a top-level window of our own class.
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
@@ -1361,10 +1437,10 @@ fn open_settings() {
             SETTINGS_CLASS,
             w!("Freefall Settings"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            160,
-            100,
-            500,
-            640,
+            x,
+            y,
+            width,
+            height,
             None,
             None,
             None,
@@ -1373,6 +1449,7 @@ fn open_settings() {
     }) else {
         return;
     };
+    icon::apply_window_icons(hwnd);
     SETTINGS_HWND.with(|c| c.set(hwnd.0 as isize));
     let (edit, button, label) = (w!("EDIT"), w!("BUTTON"), w!("STATIC"));
     let tab = WS_TABSTOP.0;
@@ -1512,11 +1589,74 @@ fn open_settings() {
         [372, y, 100, 30],
     );
     control(hwnd, label, "", 0, ID_SETTINGS_NOTE, [12, y + 36, 460, 40]);
+
+    // Right column: speech. The current speech-to-text value (the stt
+    // setting, handed to the brain as FREEFALL_STT) and the four local models
+    // the brain can download, remove and run on this PC.
+    let (x0, w) = (500, 428);
+    control(
+        hwnd,
+        label,
+        "Local speech models (on this PC, no key)",
+        0,
+        0,
+        [x0, 14, w, 20],
+    );
+    control(hwnd, label, "", 0, ID_STT_CURRENT, [x0, 38, w, 34]);
+    control(hwnd, label, "", 0, ID_STT_STATE, [x0, 76, w, 52]);
+    for (i, m) in stt::MODELS.iter().enumerate() {
+        let top = 134 + i as i32 * 28;
+        let i = i as i32;
+        control(hwnd, label, m.spec, 0, ID_MODEL_STATE + i, [x0, top + 4, 200, 18]);
+        control(
+            hwnd,
+            button,
+            "Install",
+            tab | BS_PUSHBUTTON as u32,
+            ID_MODEL_INSTALL + i,
+            [x0 + 204, top, 72, 24],
+        );
+        control(
+            hwnd,
+            button,
+            "Remove",
+            tab | BS_PUSHBUTTON as u32,
+            ID_MODEL_REMOVE + i,
+            [x0 + 280, top, 72, 24],
+        );
+        control(
+            hwnd,
+            button,
+            "Use",
+            tab | BS_PUSHBUTTON as u32,
+            ID_MODEL_USE + i,
+            [x0 + 356, top, 72, 24],
+        );
+    }
+    control(hwnd, label, "", 0, ID_STT_OP, [x0, 250, w, 40]);
+    let downloads = stt::MODELS
+        .iter()
+        .map(|m| format!("{}: {}, {}.", m.spec, m.size, m.note))
+        .collect::<Vec<_>>()
+        .join(" ");
+    control(
+        hwnd,
+        label,
+        &format!(
+            "Downloads: {downloads} Files come from Hugging Face, pinned by revision and checked by SHA-256. \
+             The brain downloads them with the Python it runs on (the bundled brain, or Brain Python above). \
+             Removing a model deletes its files."
+        ),
+        0,
+        0,
+        [x0, 298, w, 280],
+    );
     with_app(|app| fill_settings(app, hwnd));
     show(hwnd);
+    open_stt(hwnd);
 }
 
-fn fill_settings(app: &App, hwnd: HWND) {
+fn fill_settings(app: &mut App, hwnd: HWND) {
     let s = &app.settings;
     set_text(hwnd, ID_PROVIDER, &s.provider);
     let key = settings::key_name(&s.provider).unwrap_or(KEY_NAMES[0]);
@@ -1535,6 +1675,213 @@ fn fill_settings(app: &App, hwnd: HWND) {
     set_text(hwnd, ID_BRAIN_URL, &s.brain_url);
     set_text(hwnd, ID_BRAIN_PYTHON, &s.brain_python);
     key_status(hwnd);
+    refresh_stt_view(app, hwnd);
+}
+
+// ------------------------------------------------------- local speech models
+
+/// The window that shows the speech controls: the Settings window when it is
+/// open, else `fallback` (the task window, whose ids do not match, so updates
+/// are no-ops). Does not touch the app state, so it is safe while it is borrowed.
+fn stt_window(fallback: HWND) -> HWND {
+    let settings = SETTINGS_HWND.with(Cell::get);
+    if settings != 0 { hwnd_from(settings) } else { fallback }
+}
+
+/// Bring the speech controls in line with the saved stt setting, the cached
+/// model status and the running (or finished) command.
+fn refresh_stt_view(app: &App, hwnd: HWND) {
+    set_text(hwnd, ID_STT_CURRENT, &stt::now_text(&app.settings.stt));
+    set_text(hwnd, ID_STT_STATE, &stt::runtime_text(app.stt_status.as_ref()));
+    let checked = app.stt_status.as_ref().and_then(|r| r.as_ref().ok());
+    for i in 0..stt::MODELS.len() {
+        set_text(hwnd, ID_MODEL_STATE + i as i32, &stt::model_label(i, checked));
+        let [install, remove, use_] = stt::buttons(app.stt_ops.phase(), checked, &app.settings.stt, i);
+        for (id, button) in [
+            (ID_MODEL_INSTALL + i as i32, install),
+            (ID_MODEL_REMOVE + i as i32, remove),
+            (ID_MODEL_USE + i as i32, use_),
+        ] {
+            set_text(hwnd, id, &button.label);
+            enable(hwnd, id, button.enabled);
+        }
+    }
+    set_text(hwnd, ID_STT_OP, app.stt_ops.label().as_deref().unwrap_or_default());
+}
+
+/// Start `request` on its worker thread: the guard refuses a second command
+/// while one runs. The worker resolves the same brain Python the app starts
+/// the brain with, runs the CLI with no console window and reports back
+/// through the channel and `WM_STT`. Runs no process on the window thread.
+fn start_stt(app: &mut App, request: stt::Request) -> Result<(), String> {
+    app.stt_ops.begin(request)?;
+    let tx = app.stt_tx.clone();
+    let hwnd = app.hwnd.0 as isize;
+    let python_setting = app.settings.brain_python.clone();
+    let spawned = std::thread::Builder::new()
+        .name("freefall-speech-model".into())
+        .spawn(move || {
+            let wake = |tx: &Sender<SttMsg>, msg: SttMsg| {
+                let _ = tx.send(msg);
+                // SAFETY: wakes our own window from the worker thread.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd_from(hwnd)), WM_STT, WPARAM(0), LPARAM(0));
+                }
+            };
+            let progress = |percent| wake(&tx, SttMsg::Progress(percent));
+            let done = stt::run(request, &python_setting, &progress);
+            wake(&tx, SttMsg::Done(done));
+        });
+    if let Err(e) = spawned {
+        let why = format!("cannot start the speech-model worker: {e}");
+        let _ = app.stt_ops.finish(Err(why.clone()));
+        return Err(why);
+    }
+    Ok(())
+}
+
+/// Start a command from the Settings window (a button, or the status check
+/// when the window opens), log its start and refresh the controls.
+fn start_model_op(hwnd: HWND, request: stt::Request) {
+    with_app(|app| {
+        let result = start_stt(app, request);
+        match result {
+            Ok(()) => {
+                if request != stt::Request::Status {
+                    log(app, &format!("speech-model: {}...", request.doing()));
+                }
+                refresh_stt_view(app, hwnd);
+            }
+            Err(e) => {
+                log(app, &format!("speech-model: {e}"));
+                set_text(hwnd, ID_SETTINGS_NOTE, &e);
+            }
+        }
+    });
+}
+
+/// Settings opened: draw the speech panel and check the installed models
+/// (unless a command is already running; its report refreshes the panel).
+fn open_stt(hwnd: HWND) {
+    let check = with_app(|app| {
+        refresh_stt_view(app, hwnd);
+        !app.stt_ops.busy()
+    })
+    .unwrap_or(false);
+    if check {
+        start_model_op(hwnd, stt::Request::Status);
+    }
+}
+
+/// The speech-model worker reported: progress, or a finished command with its
+/// refreshed status. Logs one short line (done, or why it failed) and
+/// updates the speech panel and the cached status.
+fn on_stt(app: &mut App) {
+    while let Ok(msg) = app.stt_rx.try_recv() {
+        match msg {
+            SttMsg::Progress(percent) => app.stt_ops.progress(percent),
+            SttMsg::Done(done) => {
+                if app.stt_ops.running() != Some(done.request) {
+                    continue; // a report for nothing that is running any more
+                }
+                let stt::Finished {
+                    request,
+                    result,
+                    status,
+                } = done;
+                if status.is_some() {
+                    app.stt_status = status;
+                }
+                let outcome = match request {
+                    stt::Request::Status => match &result {
+                        Err(e) => Err(format!("cannot check local speech models: {e}")),
+                        Ok(_) => match app.stt_status.as_ref().and_then(|r| r.as_ref().ok()) {
+                            Some(s) if s.runtime_problem().is_none() => {
+                                let ready = s.installed_specs();
+                                Ok(format!(
+                                    "on-device speech is available; {}",
+                                    if ready.is_empty() {
+                                        "no models downloaded yet".to_string()
+                                    } else {
+                                        format!("installed: {}", ready.join(", "))
+                                    }
+                                ))
+                            }
+                            Some(s) => Ok(format!(
+                                "on-device speech cannot run here: {}",
+                                s.runtime_problem().unwrap_or_default()
+                            )),
+                            None => Err("cannot check local speech models".to_string()),
+                        },
+                    },
+                    _ => match &result {
+                        Ok(message) => Ok(message.clone()),
+                        Err(e) => Err(format!("{} failed: {e}", request.doing())),
+                    },
+                };
+                match &outcome {
+                    Ok(message) if request == stt::Request::Status => log(app, &format!("speech-model: {message}")),
+                    Ok(message) => log(app, &format!("speech-model: {message}.")),
+                    Err(why) => log(app, &format!("speech-model: {why}")),
+                }
+                // The status label shows what the command did or why it failed.
+                app.stt_ops.finish(result);
+            }
+        }
+    }
+    let hwnd = stt_window(app.hwnd);
+    refresh_stt_view(app, hwnd);
+}
+
+/// "Use": set the `stt` setting to the model's spec, save it and restart the
+/// brain the app started so it picks up FREEFALL_STT (the same restart Save
+/// does when the speech-to-text value changes). Works without a command.
+fn use_model(hwnd: HWND, index: usize) {
+    let Some(model) = stt::MODELS.get(index) else { return };
+    let Some(value) = stt::use_value(model.spec) else {
+        return;
+    };
+    let Some(mut s) = with_app(|a| a.settings.clone()) else {
+        return;
+    };
+    let before = s.stt.clone();
+    s.stt = value.to_string();
+    let path = with_app(|a| a.settings_path.clone()).flatten();
+    if let Some(p) = &path
+        && let Err(e) = s.save(p)
+    {
+        set_text(hwnd, ID_SETTINGS_NOTE, &e);
+        return;
+    }
+    let changed = s.stt != before;
+    set_text(hwnd, ID_STT, &s.stt);
+    with_app(|a| {
+        log(
+            a,
+            &format!("speech-model: Speech-to-text set to {value} (local model, audio stays on this PC)"),
+        );
+        a.settings = s;
+        if changed {
+            start_brain(a);
+        }
+        refresh(a);
+        refresh_stt_view(a, hwnd);
+    });
+    set_text(
+        hwnd,
+        ID_SETTINGS_NOTE,
+        &if changed {
+            format!("Speech-to-text is {value}. The brain restarts to use it.")
+        } else {
+            format!("Speech-to-text is already {value}.")
+        },
+    );
+}
+
+/// The catalog index a model button id belongs to (`base + index`).
+fn model_button(id: i32, base: i32) -> Option<usize> {
+    let i = id.checked_sub(base)?;
+    (0..stt::MODELS.len() as i32).contains(&i).then_some(i as usize)
 }
 
 /// The Settings window's warning under "Safety confirmations": shown while
@@ -1661,6 +2008,7 @@ fn save_settings(hwnd: HWND) {
             start_brain(a);
         }
         refresh(a);
+        refresh_stt_view(a, hwnd);
     });
     if problems.is_empty() {
         let confirm = if s.confirmations {
@@ -1686,6 +2034,17 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 (ID_KEY_SAVE, BN_CLICKED) => save_key(hwnd, false),
                 (ID_KEY_REMOVE, BN_CLICKED) => save_key(hwnd, true),
                 (ID_CONFIRM, BN_CLICKED) => confirm_warning(hwnd, checked(hwnd, ID_CONFIRM)),
+                (id, BN_CLICKED) if model_button(id, ID_MODEL_INSTALL).is_some() => {
+                    let i = model_button(id, ID_MODEL_INSTALL).unwrap_or(0);
+                    start_model_op(hwnd, stt::Request::Install(stt::MODELS[i].spec));
+                }
+                (id, BN_CLICKED) if model_button(id, ID_MODEL_REMOVE).is_some() => {
+                    let i = model_button(id, ID_MODEL_REMOVE).unwrap_or(0);
+                    start_model_op(hwnd, stt::Request::Remove(stt::MODELS[i].spec));
+                }
+                (id, BN_CLICKED) if model_button(id, ID_MODEL_USE).is_some() => {
+                    use_model(hwnd, model_button(id, ID_MODEL_USE).unwrap_or(0));
+                }
                 (id, _) if id == IDCANCEL.0 => close_settings(hwnd),
                 _ => {}
             }
@@ -1739,6 +2098,7 @@ fn prompt_drive(question: &str) -> (bool, String) {
     }) else {
         return (false, String::new());
     };
+    icon::apply_window_icons(hwnd);
     let label = format!("{question}\n\nType drive and press OK to allow it for this task only.");
     control(hwnd, w!("STATIC"), &label, 0, 0, [12, 12, 420, 110]);
     control(
@@ -1849,6 +2209,7 @@ fn create_confirm_dialog(summary: &str, countdown_s: f64, since: Instant) -> Opt
         )
     }
     .ok()?;
+    icon::apply_window_icons(hwnd);
     let label = format!("The brain wants to:\n\n{}", summary.trim());
     control(hwnd, w!("STATIC"), &label, 0, ID_CONFIRM_SUMMARY, [14, 12, 480, 100]);
     control(hwnd, w!("STATIC"), "", 0, ID_CONFIRM_COUNTDOWN, [14, 118, 480, 22]);
