@@ -59,8 +59,8 @@
     },
     "user": "One Esc clears every drawing (draw.event cleared); Esc twice still stops everything. A click on a drawing's outline, label or close button dismisses it; its context menu erases it or every drawing in its window. Drawings on a window or element follow it when it moves (draw.event moved).",
     "x-todo": {
-      "windows": "TODO: not implemented; the Windows client does not send draw, so it only gets point and the v1 lines (which it acknowledges as no input).",
-      "linux": "TODO: not implemented; same as Windows."
+      "windows": "Partly: the Windows desktop app (freefall-windows-app, Guide overlay) advertises draw and draws point, box, highlight, circle, arrow, line, stroke, pen, marker and clear; text, labels, cards, steps, ellipse, erase, answer cards, #N element placement (except point #N), draw.event and draw.visible are not implemented. The headless freefall-windows CLI still does not send draw and acknowledges draw lines as no-ops.",
+      "linux": "TODO: not implemented; same as the Windows CLI (no draw capability, draw lines are no-ops)."
     }
   },
   "$ref": "#/$defs/Envelope",

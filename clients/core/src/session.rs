@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::ink::{self, DrawUpdate, Ink};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -49,6 +50,12 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// This client can show drawings on an overlay (the Windows desktop app).
+    /// With a drawing sink installed ([`Client::set_draw_sink`]),
+    /// `session.create` advertises the `draw` capability and draw lines and
+    /// `ink.draw` events are handed to the sink. Off by default: the headless
+    /// clients never advertise `draw` and accept draw lines as no-ops.
+    pub overlay: bool,
 }
 
 impl ClientConfig {
@@ -63,6 +70,7 @@ impl ClientConfig {
             confirmations: None,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            overlay: false,
         }
     }
 }
@@ -109,6 +117,12 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// Receives every drawing change for the overlay (parsed ink with the frame
+/// mapping it is drawn on, and [`DrawUpdate::Clear`] when the drawings go).
+/// Called on the session's thread; the app forwards the updates to its UI
+/// thread. Only used when [`ClientConfig::overlay`] is set.
+pub type DrawSink = Box<dyn FnMut(DrawUpdate) + Send>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -178,6 +192,10 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// The overlay's sink: receives draw updates when `cfg.overlay` is set.
+    draw_sink: Option<DrawSink>,
+    /// Whether anything was drawn since the last clear (sent to the sink).
+    has_ink: bool,
 }
 
 impl<T: Transport> Client<T> {
@@ -208,7 +226,20 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            draw_sink: None,
+            has_ink: false,
         }
+    }
+
+    /// Install the overlay's drawing sink (see [`ClientConfig::overlay`]).
+    /// Call it before [`Client::start`] so `session.create` advertises `draw`.
+    pub fn set_draw_sink(&mut self, sink: DrawSink) {
+        self.draw_sink = Some(sink);
+    }
+
+    /// Whether drawings can be shown: the overlay is enabled and has a sink.
+    fn drawing(&self) -> bool {
+        self.cfg.overlay && self.draw_sink.is_some()
     }
 
     pub fn now(&self) -> f64 {
@@ -242,6 +273,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.drawing() {
+            capabilities.push(CAPABILITY_DRAW.to_string()); // only a client that can show drawings
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -477,6 +511,8 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    // The task is over: its drawings go too.
+                    self.emit_clear();
                 }
                 self.labels.push(l.label.clone());
             }
@@ -530,9 +566,154 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::InkDraw(i) => {
+                // `ink.draw`: the brain's rect for `inspect`, or a companion
+                // mark. Drawn on the latest frame; never input, never an error.
+                if self.drawing()
+                    && let Ok(ink) = ink::ink_from_event(i)
+                    && let Some(mapping) = self.latest_mapping()
+                {
+                    self.emit_draw(DrawUpdate::Ink { ink, mapping });
+                }
+            }
+            BrainEvent::TaskUpdated(t) => {
+                if matches!(t.state.as_str(), "done" | "stopped") {
+                    self.emit_clear();
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// The mapping of the newest captured frame: what `ink.draw` events and
+    /// `point` lines are drawn on (as on macOS).
+    fn latest_mapping(&self) -> Option<ink::Mapping> {
+        self.frames.back().map(|(_, m)| ink::Mapping::from(*m))
+    }
+
+    /// The mapping a draw command names (`frame_seq`, else the session's
+    /// newest frame seq), falling back to the newest frame (as on macOS).
+    fn draw_mapping(&self, c: &WireCommand) -> Option<ink::Mapping> {
+        c.frame_seq
+            .or(Some(self.seq))
+            .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m))
+            .map(ink::Mapping::from)
+            .or_else(|| self.latest_mapping())
+    }
+
+    /// Hands one drawing change to the overlay sink. A `clear` ink becomes
+    /// [`DrawUpdate::Clear`]; an empty clear sends nothing.
+    fn emit_draw(&mut self, update: DrawUpdate) {
+        if !self.drawing() {
+            return;
+        }
+        if matches!(update, DrawUpdate::Clear) || matches!(&update, DrawUpdate::Ink { ink: Ink::Clear, .. }) {
+            self.emit_clear();
+            return;
+        }
+        self.has_ink = true;
+        if let Some(sink) = self.draw_sink.as_mut() {
+            sink(update);
+        }
+    }
+
+    /// Tells the overlay to remove every mark, when anything was drawn since
+    /// the last clear. Called when a task ends, the user stops (Esc twice,
+    /// Stop) or the session exits.
+    fn emit_clear(&mut self) {
+        if !self.drawing() || !self.has_ink {
+            return;
+        }
+        self.has_ink = false;
+        if let Some(sink) = self.draw_sink.as_mut() {
+            sink(DrawUpdate::Clear);
+        }
+    }
+
+    /// Removes every drawing from the overlay (the runner calls it when a
+    /// task ends, whatever the outcome).
+    pub fn clear_drawings(&mut self) {
+        self.emit_clear();
+    }
+
+    /// A draw line (`x-draw`): acknowledged `via: overlay` when the client
+    /// can draw, else as a no-op. Never posts input, never weakens the mode
+    /// gate for acting lines. Shapes the overlay does not draw (text, cards,
+    /// labels, steps, ellipse, erase, answer, `#N` placement) and malformed
+    /// lines are ignored with `via: noop`.
+    fn draw_line(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let Ok(ink) = ink::parse_draw_line(&c.line) else {
+            return Ok(json!({ "via": "noop" }));
+        };
+        if !self.drawing() {
+            return Ok(json!({ "via": "noop" }));
+        }
+        match ink {
+            Ink::Clear => self.deliver_ink(ink),
+            Ink::Draw(_) => {
+                let mapping = self.draw_mapping(c).ok_or("no_frame_mapping")?;
+                self.emit_draw(DrawUpdate::Ink { ink, mapping });
+                Ok(json!({ "via": "overlay" }))
+            }
+        }
+    }
+
+    /// A Guide `point` line: `point X Y ["label"]` or `point #N ["label"]`
+    /// (the centre of element N from the command's table). Shows a marker ring
+    /// on the overlay when the client can draw; otherwise a no-op.
+    fn show_point(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if !self.drawing() {
+            return Ok(json!({ "via": "noop" }));
+        }
+        let text = c.line.trim();
+        let rest = text.get("point".len()..).unwrap_or("").trim_start();
+        let ink = if rest.starts_with('#') {
+            match self.point_element(c) {
+                Some(draw) => Ink::Draw(draw),
+                None => return Ok(json!({ "via": "noop" })),
+            }
+        } else {
+            match ink::parse_draw_line(text) {
+                Ok(ink) => ink,
+                Err(_) => return Ok(json!({ "via": "noop" })),
+            }
+        };
+        self.deliver_ink(ink)
+    }
+
+    /// `point #N`: a marker ring at the centre of element N in the command's
+    /// table (frame pixels, as its table's frame).
+    fn point_element(&self, c: &WireCommand) -> Option<ink::Draw> {
+        let r = c.element.as_ref()?;
+        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table)?;
+        let el = table.iter().find(|e| e.n == Some(r.n))?;
+        Some(ink::Draw {
+            shape: ink::Shape::Point {
+                x: el.x as f64 + el.w as f64 / 2.0,
+                y: el.y as f64 + el.h as f64 / 2.0,
+            },
+            color: ink::GUIDE_COLOR,
+            ttl_ms: None,
+            keep: false,
+            id: None,
+            width: None,
+        })
+    }
+
+    /// Delivers parsed ink with the newest frame's mapping (`via: overlay`).
+    fn deliver_ink(&mut self, ink: Ink) -> Result<Value, String> {
+        match ink {
+            Ink::Clear => {
+                self.emit_clear();
+                Ok(json!({ "via": "overlay" }))
+            }
+            Ink::Draw(_) => {
+                let mapping = self.latest_mapping().ok_or("no_frame_mapping")?;
+                self.emit_draw(DrawUpdate::Ink { ink, mapping });
+                Ok(json!({ "via": "overlay" }))
+            }
+        }
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -595,6 +776,15 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        // Drawings and Guide points never post input and are allowed in every
+        // mode (they never reach the mode gate or an input backend).
+        if line.is_draw() {
+            return if matches!(line, Line::Draw) {
+                self.draw_line(c)
+            } else {
+                self.show_point(c)
+            };
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -794,6 +984,11 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // One Esc clears the drawings, as on macOS; Esc twice still stops
+        // everything (the second Esc finds nothing left to clear).
+        if e.tag != safety::EVENT_TAG && matches!(e.kind, crate::safety::UserEventKind::KeyDown { escape: true }) {
+            self.emit_clear();
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -802,6 +997,7 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                self.emit_clear();
                 NackScope::Escape
             }
         };
@@ -852,6 +1048,7 @@ impl<T: Transport> Client<T> {
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
+        self.emit_clear();
         let _ = self.release_input();
     }
 }

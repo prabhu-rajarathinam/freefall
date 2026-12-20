@@ -52,6 +52,7 @@ use crate::brain::Brain;
 use crate::confirm;
 use crate::credentials::{self, CredentialManager, Store};
 use crate::mode::{self, Ask, MODES, Source};
+use crate::overlay::{DrawUpdate, Drawing, Ink, Overlay};
 use crate::session::{self, Event, Running};
 use crate::settings::{self, KEY_NAMES, STT_CHOICES, Secret, Settings};
 use crate::speech::Speaker;
@@ -155,6 +156,14 @@ struct App {
     /// The brain's open confirmation dialog, if the task is waiting for an
     /// answer. At most one at a time.
     confirm: Option<OpenConfirm>,
+    /// The Guide/ink overlay window (created hidden on this thread; None when
+    /// Windows could not create it: the app keeps running without drawings
+    /// and does not advertise the `draw` capability).
+    overlay: Option<Overlay>,
+    /// The marks on the overlay, mapped to screen pixels on the overlay's clock.
+    drawing: Drawing,
+    /// Whether an overlay error was already written to the log.
+    overlay_noted: bool,
 }
 
 /// A brain confirmation waiting for the user: its dialog window, when its
@@ -219,6 +228,67 @@ impl App {
         if confirm::remaining_s(countdown_s, elapsed).is_none() {
             enable(hwnd, IDYES.0, false);
             self.deny_confirm();
+        }
+    }
+
+    /// Removes every drawing and hides the overlay (task ended, Stop, mode
+    /// changed away, window closed).
+    fn clear_overlay(&mut self) {
+        self.drawing.clear();
+        if let Some(o) = self.overlay.as_mut() {
+            o.clear();
+        }
+    }
+
+    /// Shows the overlay for a task that is starting (Guide: an empty,
+    /// click-through layer until a drawing arrives). Errors are logged once.
+    fn show_overlay(&mut self) {
+        let mut error = None;
+        if let Some(o) = self.overlay.as_mut() {
+            if !o.is_visible() {
+                o.show();
+            }
+            error = o.last_error().map(str::to_string);
+        }
+        if let Some(e) = error {
+            self.note_overlay_error(&e);
+        }
+    }
+
+    /// Applies one drawing change from the task worker on the UI thread, at
+    /// the overlay's clock, and shows or hides the overlay window.
+    fn on_draw(&mut self, update: DrawUpdate) {
+        let Some(o) = self.overlay.as_ref() else {
+            self.drawing.clear();
+            return;
+        };
+        let now = o.now();
+        // Drop marks whose lifetime ran out before applying the new one.
+        self.drawing.expire(now);
+        let changed = self.drawing.apply_update(&update, now);
+        let cleared = matches!(&update, DrawUpdate::Clear | DrawUpdate::Ink { ink: Ink::Clear, .. });
+        if !changed && !cleared {
+            return;
+        }
+        let mut error = None;
+        let empty = self.drawing.is_empty();
+        if let Some(o) = self.overlay.as_mut() {
+            if cleared || empty {
+                o.clear();
+            } else {
+                o.apply(&self.drawing);
+            }
+            error = o.last_error().map(str::to_string);
+        }
+        if let Some(e) = error {
+            self.note_overlay_error(&e);
+        }
+    }
+
+    fn note_overlay_error(&mut self, error: &str) {
+        if !self.overlay_noted {
+            self.overlay_noted = true;
+            log(self, &format!("overlay: {error}"));
         }
     }
 }
@@ -366,6 +436,12 @@ pub fn run(options: Options) -> Result<(), String> {
     let (brain_tx, brain_rx) = channel();
     let speech = Speaker::new();
     speech.set_enabled(settings.speak_replies);
+    // The overlay window is created hidden on this (the UI) thread. If Windows
+    // or GDI+ cannot provide it, the app keeps running without drawings.
+    let (overlay, overlay_error) = match Overlay::new() {
+        Ok(o) => (Some(o), None),
+        Err(e) => (None, Some(e)),
+    };
     APP.with(|cell| {
         *cell.borrow_mut() = Some(App {
             hwnd,
@@ -388,8 +464,14 @@ pub fn run(options: Options) -> Result<(), String> {
             speech,
             speech_noted: false,
             confirm: None,
+            overlay,
+            drawing: Drawing::new(),
+            overlay_noted: false,
         })
     });
+    if let Some(e) = overlay_error {
+        with_app(|app| log(app, &format!("overlay: {e} (drawings are off)")));
+    }
     // SAFETY: registered once; the tray re-adds its icon when Explorer restarts.
     TASKBAR_CREATED.with(|c| c.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }));
     tray(hwnd, NIM_ADD, "Freefall");
@@ -776,6 +858,7 @@ fn request(app: &App, kind: session::RequestKind, text: String) -> session::Requ
         fake: app.options.fake,
         consent_file: consent::default_path(),
         confirmations: app.settings.confirmations,
+        overlay: app.overlay.is_some(),
     }
 }
 
@@ -831,6 +914,13 @@ fn send_task(app: &mut App) {
             set_text(app.hwnd, ID_TASK, "");
             app.recipients = None;
             app.running = Some(r);
+            // A Guide task gets the overlay at once (empty and click-through
+            // until the brain draws); other modes only show it if a drawing
+            // actually arrives.
+            app.clear_overlay();
+            if app.mode == Mode::Guide {
+                app.show_overlay();
+            }
         }
         Err(e) => reply(app, &e),
     }
@@ -865,12 +955,15 @@ fn on_worker(app: &mut App) {
                 log(app, &line);
             }
             Event::Confirm { request, reply } => app.open_confirm(request, reply),
+            Event::Draw(update) => app.on_draw(update),
             Event::Finished { mode: m, result } => {
                 // A dialog still open when the task is over (the worker's own
                 // countdown ran out, or Stop) says no and closes.
                 app.deny_confirm();
                 app.running = None;
                 app.mode = mode::after_run(m);
+                // The task ended (done, stopped or failed): the drawings go.
+                app.clear_overlay();
                 let ours = app.brain.as_ref().is_some_and(|b| b.owner_token.is_some());
                 match result {
                     Ok(()) => {
@@ -923,6 +1016,10 @@ fn select_mode(app: &mut App, requested: Mode) {
         .and_then(|m| mode::available(m, app.settings.private_app.as_deref()).map(|()| m))
     {
         Ok(m) => {
+            if m != app.mode {
+                // Moving away from the mode the drawings belong to clears them.
+                app.clear_overlay();
+            }
             app.mode = m;
             if m == Mode::Drive {
                 reply(
@@ -940,6 +1037,8 @@ fn stop(app: &mut App) {
     // Stop during a confirmation says no at once, so the waiting task goes on
     // and sees the stop instead of sitting until the countdown runs out.
     app.deny_confirm();
+    // Stop removes every drawing at once (the worker's clear follows).
+    app.clear_overlay();
     if let Some(r) = &app.running {
         // Running::stop also signals the spoken task's Enter wait, so the
         // worker never stays blocked when the button is still held.
@@ -982,6 +1081,10 @@ fn ptt_press(app: &mut App, release: u32) {
             app.recipients = None;
             app.running = Some(r);
             app.ptt_release = Some(release);
+            app.clear_overlay();
+            if app.mode == Mode::Guide {
+                app.show_overlay();
+            }
             // SAFETY: a timer on our own window.
             unsafe { SetTimer(Some(app.hwnd), TIMER_PTT, 40, None) };
         }
@@ -1053,6 +1156,7 @@ fn quit(hwnd: HWND) {
     if let Some(r) = running {
         r.stop_and_wait(Duration::from_secs(5));
     }
+    with_app(App::clear_overlay);
     tray(hwnd, NIM_DELETE, "");
     // Drop the brain (it stops) and the rest of the state.
     APP.with(|cell| drop(cell.borrow_mut().take()));
@@ -1211,7 +1315,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Closing the window hides it; Quit is in the tray menu.
+            // Closing the window hides it; Quit is in the tray menu. The
+            // overlay goes with it.
+            with_app(App::clear_overlay);
             // SAFETY: our own window.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);

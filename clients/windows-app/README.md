@@ -181,32 +181,51 @@ output device.
 
 ## Overlay / Guide drawing
 
-`src/overlay.rs` has the companion overlay's ink: the pure, OS-neutral model
-and the Windows window that shows it. **The window and model are built and
-tested, but they are not wired into the app yet**: `ui.rs` and `session.rs`
-do not feed it, the app does not yet advertise the `draw` capability or send
-`draw.event`, so nothing is drawn on screen by the app as shipped.
+`src/overlay.rs` is the companion overlay: the Windows window that shows ink
+on top of the screen, and (re-exported from `freefall_client_core::ink`) the
+pure, OS-neutral ink model. It is wired into the task session and the task
+window: **the app draws what the brain sends as drawing lines and `ink.draw`
+events, in Guide and any other mode** (drawings never post input and never
+weaken Guide's refusal of acting commands).
 
-- **What is drawn:** a point marker ring, circle, straight arrow, rectangle
-  box, highlight (translucent rectangle with outline), line, and pen, marker or
-  stroke polylines, plus `clear`. The pure model maps frame pixels to screen
-  physical pixels (`Mapping`: the frame's screen region in physical pixels and
-  the frame size), clips every shape to the frame's bounds, and gives each mark
-  a lifetime: 6 s by default (the macOS app's Guide ink time) fading over the
-  last 0.8 s, `ttl_ms` from an `ink.draw` event, or `keep` until cleared. At
-  most 24 marks are on screen (the oldest goes first), and a drawing with the
-  same `@id` replaces the earlier one. All of this is unit-tested on any OS.
-- **Wire formats parsed:** one `ink.draw` brain event (`parse_ink`: the
-  protocol's `InkDraw` schema, `circle`, `rect`, `arrow`, `line`, `clear`,
-  with `color` and `ttl_ms`, plus the `point`, `box`/`highlight` and
-  `pen`/`marker`/`stroke` params the model supports; `text` is refused) and
-  one draw line of the protocol's `x-draw` set
-  (`parse_draw_line`, as the brain's `draw.py` writes it: `box`, `highlight`,
-  `circle`, `arrow`, `line`, `stroke`, `pen`, `marker`, `point`, `clear`,
-  with `color=`, `width=`, `keep`, `@id`). Unknown, malformed and unsupported
-  shapes are errors the caller ignores. Text, labels, cards, numbered steps,
-  answer cards, `erase`, `#N` element placement and `draw.visible` (marks in
-  the frames sent to the brain) are not implemented.
+- **Capability and wire:** when the overlay window exists, the app's session
+  advertises the `draw` capability in `session.create` (the headless
+  `freefall-windows` CLI does not, and the app does not when `Overlay::new`
+  fails). The session accepts the protocol's draw lines in
+  `computer.commands` (`x-draw`, as `src/freefall/draw.py` writes them) and
+  `ink.draw` brain events (the `Inspect` rect, the live companion's circle),
+  acknowledges a shown draw line `observed.via: overlay`, and never posts
+  input for them. Guide acting lines (`click`, `type`, ...) are still refused
+  with `bad_command: guide mode never acts`.
+- **What is drawn:** a point marker ring (`point X Y ["label"]` and `point #N
+  ["label"]` at the centre of element N of the command's table), circle,
+  straight arrow, rectangle box, highlight (translucent rectangle with
+  outline), line, and pen, marker or stroke polylines, plus `clear`. Options
+  `color=`, `width=`, `keep`, `@id`/`id=` and `straight` are honoured; a
+  quoted label is accepted and not drawn. The pure model maps frame pixels to
+  screen physical pixels (`Mapping`: the captured region in physical pixels
+  and the frame size), clips every shape to the frame's bounds, and gives
+  each mark a lifetime: 6 s by default (the macOS app's Guide ink time) fading
+  over the last 0.8 s, `ttl_ms` from an `ink.draw` event, or `keep` until
+  cleared. At most 24 marks are on screen (the oldest goes first), and a
+  drawing with the same `@id` replaces the earlier one.
+- **Not drawn (acknowledged `via: noop` and ignored):** `text`, `label`,
+  `card`, `step`, `answer`, `ellipse`, `erase`, element placement (`box #N`
+  and the other `#N` shapes except `point #N`), `icon=`, and malformed lines.
+  There is no companion pointer, no answer card, no label text, no
+  click-to-dismiss or per-drawing menu, no `draw.event` feedback to the brain,
+  no `draw.visible` (the drawings are not in the frames sent to the brain)
+  and no separate 8-kept-drawing limit (the cap is 24 marks in all). `inspect`
+  still sends its `ink.draw` rect to every client.
+- **Showing and clearing:** the overlay window is created hidden on the UI
+  thread at start-up. A Guide task shows it when the task starts (empty and
+  click-through until something arrives); in other modes it appears only if a
+  drawing arrives. It is cleared and hidden when the task ends (`task.updated`
+  done/stopped, `Paused` label, runner exit), when Stop is pressed, when the
+  session stops on Esc twice (one Esc clears the drawings; Esc twice also
+  stops), when the mode changes, and when the task window closes or the app
+  quits. If `Overlay::new()` fails (no window, no GDI+) the reason is logged,
+  the app keeps running without drawings and advertises no `draw`.
 - **The window:** a topmost, layered, click-through, no-activate tool window
   over the virtual screen, per-monitor DPI aware, never taking focus or input
   (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
@@ -214,15 +233,8 @@ do not feed it, the app does not yet advertise the `draw` capability or send
   draws with GDI+ into a 32-bit premultiplied ARGB DIB section and presents
   it with `UpdateLayeredWindow`, fading with a `WM_TIMER` on its own window
   (dispatched by the app's existing message loop) and hiding itself when
-  nothing is left. `Overlay::new()` returns a reason when the window or GDI+
-  cannot be created; the app keeps running without it. `Overlay` lives on the
-  UI thread only (not `Send`); the pure model types are plain `Send` data.
-- **To enable it when wiring:** build a `Drawing` with `Drawing::add` from a
-  parsed `Ink`, the frame's `Mapping` (region in physical pixels, frame size)
-  and `overlay.now()`, then call `overlay.apply(&drawing)` (it shows itself
-  when there are live marks) and `overlay.clear()` when a task ends or the
-  user dismisses the drawings. The overlay covers the whole virtual screen
-  with one DIB, redrawn on each fade frame.
+  nothing is left. `Overlay` lives on the UI thread only (not `Send`); the
+  pure model types and `DrawUpdate` are plain `Send` data.
 - **Smoke tests:** two ignored tests (`cargo test -p freefall-windows-app --
   --ignored`) open the real window for a moment on a desktop and check its
   styles, that clicks pass through, and that a TTL drawing fades and hides
@@ -235,10 +247,13 @@ do not feed it, the app does not yet advertise the `draw` capability or send
 - Command results and log lines show when a task ends (the shared runner
   reports them then); replies (`say:`) stream as they arrive.
 - Follow-up turns in one session (each Send is one session, as the CLI's
-  `--text`), task history, wiring the on-screen overlay for Guide mode into
-  the task session and window (the overlay module itself is built; see
-  "Overlay / Guide drawing"), an app icon of its own (the stock application
-  icon is used), code signing, and Private-mode app picking from a list.
+  `--text`), task history, an app icon of its own (the stock application icon
+  is used), code signing, and Private-mode app picking from a list.
 - A local speech models picker in the app (the Settings field passes any
   `FREEFALL_STT` value to the brain; local models are configured in the
   brain, not picked here).
+- Overlay companion features beyond the ink above: text labels, cards, the
+  written answer card, numbered steps, ellipse, erase, `#N` drawings that
+  follow an element (except the `point #N` marker ring), a companion pointer,
+  click-to-dismiss/menus, `draw.event` feedback and `draw.visible`; the Linux
+  client has no overlay yet (it does not advertise `draw`).

@@ -159,6 +159,8 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // brain keeps its own confirmations setting.
         confirm: None,
         confirmations: None,
+        // The CLI has no overlay window: it does not advertise `draw`.
+        draw: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -174,6 +176,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         enter: None,
         confirm: None,
         confirmations: None,
+        draw: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

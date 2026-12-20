@@ -96,8 +96,14 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Capabilities the Rust clients implement. `live` and `voice.out` come
+/// later. `draw` ([`CAPABILITY_DRAW`]) is advertised in `session.create` only
+/// by a client that can actually show drawings (the Windows desktop app with
+/// its overlay window); the headless clients never send it.
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "draw"];
+/// Drawing on the overlay: the brain then sends draw lines (`x-draw`), and
+/// `point`, `circle`, `arrow`, `highlight` and `clear` go to every client.
+pub const CAPABILITY_DRAW: &str = CAPABILITIES[2];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -427,6 +433,20 @@ pub struct AxQuery {
     pub app: Option<String>,
 }
 
+/// One brain `ink.draw` event (the protocol's `InkDraw` schema, plus the
+/// `point`, `box`, `highlight`, `pen`, `marker` and `stroke` params the
+/// overlay draws). Unknown shapes are kept here and refused by the ink parser.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InkDraw {
+    pub shape: String,
+    #[serde(default)]
+    pub params: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: Value,
@@ -444,6 +464,7 @@ pub enum BrainEvent {
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
+    InkDraw(InkDraw),
     TaskUpdated(TaskUpdated),
     Other(String),
 }
@@ -472,6 +493,7 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
+            ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),

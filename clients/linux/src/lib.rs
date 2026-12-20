@@ -164,6 +164,8 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // its own confirmations setting.
         confirm: None,
         confirmations: None,
+        // No overlay window on Linux yet: it does not advertise `draw`.
+        draw: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

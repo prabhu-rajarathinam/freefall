@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::consent::Gate;
+use freefall_client_core::ink::DrawUpdate;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{ConfirmRequest, Mode};
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, MicStart, RunHooks, WaitEnter};
@@ -49,6 +50,10 @@ pub enum Event {
         request: ConfirmRequest,
         reply: Sender<bool>,
     },
+    /// A drawing change for the overlay (parsed ink with its frame mapping,
+    /// or clear when the task ends, is stopped, or the brain clears). Only
+    /// when the request has `overlay` set.
+    Draw(DrawUpdate),
     /// The run ended: Ok, or why not.
     Finished { mode: Mode, result: Result<(), String> },
 }
@@ -109,6 +114,10 @@ pub struct Request {
     /// `confirmations: false` to the brain the app started, and only that
     /// brain (see [`confirmations_field`]).
     pub confirmations: bool,
+    /// The app's overlay window exists: the session advertises the `draw`
+    /// capability and sends [`Event::Draw`] updates to the window. Off: draw
+    /// lines and `ink.draw` events are no-ops.
+    pub overlay: bool,
 }
 
 /// `confirmations` for session.create: false only when the user turned
@@ -370,6 +379,11 @@ fn run(
         rx.recv_timeout(wait).unwrap_or(false)
     });
     let confirmations = confirmations_field(req.confirmations, req.owner_token.is_some());
+    // The overlay's sink: every drawing change goes to the window thread.
+    let draw = req.overlay.then(|| {
+        let send = send.clone();
+        Box::new(move |update: DrawUpdate| send(Event::Draw(update))) as freefall_client_core::session::DrawSink
+    });
     let hooks = RunHooks {
         target,
         user_events: stoppable(monitor, stop, send.clone()),
@@ -381,6 +395,7 @@ fn run(
         enter: Some(enter.unwrap_or_else(|| Box::new(move || release.wait()))),
         confirm: Some(ask_confirm),
         confirmations,
+        draw,
     };
     runner::run_with_output(freefall_windows::CLIENT_NAME, a, backends, hooks, |line| {
         send(Event::Line(line))
@@ -437,6 +452,7 @@ mod tests {
             fake: true,
             consent_file: Some(dir.join("client-consent.json")),
             confirmations: true,
+            overlay: false,
         }
     }
 
@@ -866,6 +882,7 @@ mod tests {
                         return lines;
                     }
                 }
+                Event::Draw(_) => {}
                 e => panic!("ended early: {e:?} {lines:?}"),
             }
         }
@@ -888,6 +905,7 @@ mod tests {
         loop {
             match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
                 Event::Line(l) => lines.push(l),
+                Event::Draw(_) => {}
                 Event::Finished { result, .. } => return (lines, result),
                 e => panic!("unexpected event mid-run: {e:?} {lines:?}"),
             }
@@ -1247,6 +1265,271 @@ mod tests {
         let got = brain.join().unwrap();
         assert_eq!(got.order, "saae", "frame, audio, then input.audio.end");
         assert_eq!(got.audio, chunks.concat());
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    /// What the drawing stub brain saw from the app.
+    #[derive(Default)]
+    struct DrawGot {
+        capabilities: Vec<String>,
+        creates: usize,
+        results: Vec<serde_json::Value>,
+    }
+
+    /// A WebSocket brain for a Guide task: after the typed request it sends an
+    /// `ink.draw` rect, then a draw line (`box ... keep`, must reach the
+    /// overlay), an acting line (`click`, must be refused in Guide) and a
+    /// `say`. When `finish`, it ends the task once all three have results.
+    fn draw_brain(finish: bool) -> (String, JoinHandle<DrawGot>) {
+        use freefall_client_core::protocol::{encode, ev};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut got = DrawGot::default();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return got,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(_) => {}
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        match kind.as_str() {
+                            ev::SESSION_CREATE => {
+                                got.creates += 1;
+                                got.capabilities = v["data"]["capabilities"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|c| c.as_str().unwrap().to_string())
+                                    .collect();
+                                let created = serde_json::json!({"session": "s_1", "brain": "test",
+                                    "provider": "anthropic:claude-sonnet-5", "decider": "local", "stt": "off"});
+                                ws.send(Message::text(encode(
+                                    ev::SESSION_CREATED,
+                                    Some("s_1"),
+                                    0.0,
+                                    1,
+                                    &created,
+                                )))
+                                .unwrap();
+                            }
+                            ev::INPUT_TEXT_APPEND => {
+                                let ink = serde_json::json!({"type": "ink.draw", "id": "e1", "session": "s_1",
+                                    "ts": 1.0, "data": {"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20},
+                                    "color": "#4285ff", "ttl_ms": 1200}});
+                                ws.send(Message::text(ink.to_string())).unwrap();
+                                let cmds = serde_json::json!({"cmds": [
+                                    {"cmd_id": "d1", "line": "box 20 30 100 50 color=green keep", "frame_seq": 1, "mode": "guide"},
+                                    {"cmd_id": "d2", "line": "click 10 10", "frame_seq": 1, "mode": "guide"},
+                                    {"cmd_id": "d3", "line": "say \"hi\"", "frame_seq": 1, "mode": "guide"},
+                                ]});
+                                ws.send(Message::text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &cmds)))
+                                    .unwrap();
+                            }
+                            ev::COMMAND_RESULTS => {
+                                if let Some(results) = v["data"]["results"].as_array() {
+                                    got.results.extend(results.iter().cloned());
+                                }
+                            }
+                            _ => {}
+                        }
+                        if finish && kind == ev::COMMAND_RESULTS && got.results.iter().any(|r| r["cmd_id"] == "d3") {
+                            let task = serde_json::json!({"task_id": 1, "state": "done", "title": "t"});
+                            ws.send(Message::text(encode(ev::TASK_UPDATED, Some("s_1"), 2.0, 3, &task)))
+                                .unwrap();
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn a_guide_task_draws_through_the_session_and_clears_when_it_ends() {
+        use freefall_client_core::ink::{Color, DrawUpdate, Drawing, Ink, Mapping, Shape};
+        let (url, brain) = draw_brain(true);
+        let mut req = request(&url, Mode::Guide, "draw");
+        req.overlay = true;
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+        let mut draws = Vec::new();
+        let result = loop {
+            match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
+                Event::Line(_) => {}
+                Event::Draw(update) => draws.push(update),
+                Event::Confirm { .. } => panic!("no confirmation expected in a draw task"),
+                Event::Finished { result, .. } => break result,
+            }
+        };
+        assert_eq!(result, Ok(()));
+        assert_eq!(draws.len(), 3, "{draws:?}");
+        // The brain's `ink.draw` rect with its ttl and the frame's mapping.
+        match &draws[0] {
+            DrawUpdate::Ink {
+                ink: Ink::Draw(d),
+                mapping,
+            } => {
+                assert_eq!(
+                    d.shape,
+                    Shape::Rect {
+                        x: 10.0,
+                        y: 10.0,
+                        w: 40.0,
+                        h: 20.0
+                    }
+                );
+                assert_eq!(d.ttl_ms, Some(1200));
+                assert_eq!(
+                    *mapping,
+                    Mapping {
+                        region: [0.0, 0.0, 1280.0, 800.0],
+                        frame: [1280, 800]
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // The `box ... keep` draw line, in green.
+        match &draws[1] {
+            DrawUpdate::Ink {
+                ink: Ink::Draw(d),
+                mapping,
+            } => {
+                assert_eq!(
+                    d.shape,
+                    Shape::Rect {
+                        x: 20.0,
+                        y: 30.0,
+                        w: 100.0,
+                        h: 50.0
+                    }
+                );
+                assert_eq!(d.color, Color::parse("green").unwrap());
+                assert!(d.keep && d.id.is_none());
+                assert_eq!(mapping.frame, [1280, 800]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The task ended: the overlay is cleared.
+        assert_eq!(draws[2], DrawUpdate::Clear);
+
+        // The window's pure step: the marks are mapped and expire, then clear.
+        let mut drawing = Drawing::new();
+        assert!(drawing.apply_update(&draws[0], 1.0));
+        assert!(drawing.apply_update(&draws[1], 1.0));
+        assert_eq!(drawing.len(), 2);
+        assert_eq!(drawing.marks()[0].expires, Some(2.2));
+        assert_eq!(drawing.marks()[1].expires, None);
+        assert!(drawing.apply_update(&draws[2], 2.5) && drawing.is_empty());
+
+        let got = brain.join().unwrap();
+        assert_eq!(got.creates, 1);
+        assert!(
+            got.capabilities.contains(&"draw".to_string()),
+            "the overlay app advertises draw: {:?}",
+            got.capabilities
+        );
+        let result_of = |id: &str| {
+            got.results
+                .iter()
+                .find(|r| r["cmd_id"] == id)
+                .unwrap_or_else(|| panic!("no result for {id}: {:?}", got.results))
+                .clone()
+        };
+        assert_eq!(result_of("d1")["ok"], true);
+        assert_eq!(result_of("d1")["observed"]["via"], "overlay");
+        assert_eq!(result_of("d2")["ok"], false);
+        assert_eq!(result_of("d2")["error"], "bad_command: guide mode never acts");
+        assert_eq!(result_of("d3")["observed"]["via"], "noop");
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn stop_clears_the_overlay_of_a_guide_task() {
+        use freefall_client_core::ink::DrawUpdate;
+        let (url, brain) = draw_brain(false);
+        let mut req = request(&url, Mode::Guide, "draw-stop");
+        req.overlay = true;
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+        let mut draws = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("the run ends") {
+                Event::Line(_) => {}
+                Event::Draw(update) => {
+                    draws.push(update);
+                    if draws.len() == 2 {
+                        // Both drawings arrived: Stop removes them (and stops the worker).
+                        running.stop();
+                    }
+                }
+                Event::Confirm { .. } => panic!("no confirmation expected in a draw task"),
+                Event::Finished { result, .. } => {
+                    assert_eq!(result, Ok(()));
+                    break;
+                }
+            }
+        }
+        assert_eq!(draws.len(), 3, "{draws:?}");
+        assert!(matches!(draws[0], DrawUpdate::Ink { .. }));
+        assert!(matches!(draws[1], DrawUpdate::Ink { .. }));
+        assert_eq!(draws[2], DrawUpdate::Clear, "Stop clears the overlay");
+        assert!(running.stop_and_wait(Duration::from_secs(5)));
+        let _ = brain.join();
+        let _ = std::fs::remove_dir_all(consent.parent().unwrap());
+    }
+
+    #[test]
+    fn without_an_overlay_the_guide_task_advertises_no_draw_and_shows_nothing() {
+        let (url, brain) = draw_brain(true);
+        let req = request(&url, Mode::Guide, "no-overlay");
+        assert!(!req.overlay);
+        let consent = req.consent_file.clone().unwrap();
+        let (ask, _) = asker(vec![Some("y")]);
+        let (tx, rx) = channel();
+        let running = start(req, fake_prepare(), ask, tx, Arc::new(|| {})).unwrap();
+        let mut draws = Vec::new();
+        let result = loop {
+            match rx.recv_timeout(Duration::from_secs(30)).expect("the run ends") {
+                Event::Line(_) => {}
+                Event::Draw(update) => draws.push(update),
+                Event::Confirm { .. } => panic!("no confirmation expected in a draw task"),
+                Event::Finished { result, .. } => break result,
+            }
+        };
+        assert_eq!(result, Ok(()));
+        assert!(draws.is_empty(), "no overlay: no drawing updates: {draws:?}");
+        let got = brain.join().unwrap();
+        assert!(
+            !got.capabilities.contains(&"draw".to_string()),
+            "no overlay, no draw capability: {:?}",
+            got.capabilities
+        );
+        let d1 = got.results.iter().find(|r| r["cmd_id"] == "d1").unwrap();
+        assert_eq!(d1["ok"], true);
+        assert_eq!(d1["observed"]["via"], "noop", "draw lines are safe no-ops");
         assert!(running.stop_and_wait(Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(consent.parent().unwrap());
     }

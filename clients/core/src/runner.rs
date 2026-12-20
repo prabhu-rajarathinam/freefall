@@ -31,7 +31,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, DrawSink, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 use crate::voice;
 
@@ -218,6 +218,11 @@ pub struct RunHooks {
     /// Some(false) when the user turned safety confirmations off, only for
     /// the brain it started (which proved the owner token).
     pub confirmations: Option<bool>,
+    /// The overlay's drawing sink. Some: the client can draw, so
+    /// `session.create` advertises the `draw` capability and `ink.draw`
+    /// events and draw lines reach the sink. None (the headless clients): no
+    /// `draw` capability; draw lines are acknowledged as no-ops.
+    pub draw: Option<DrawSink>,
 }
 
 /// A microphone recording: 24 kHz PCM16 mono chunks (`voice::CHUNK_BYTES`
@@ -263,6 +268,7 @@ impl RunHooks {
             enter: None,
             confirm: None,
             confirmations: None,
+            draw: None,
         }
     }
 }
@@ -440,8 +446,14 @@ pub fn run_with_output(
         cfg.drive_consent = true;
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    // A drawing sink (the desktop app's overlay) is what makes this client
+    // able to draw: only then does session.create advertise `draw`.
+    cfg.overlay = hooks.draw.is_some();
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(draw) = hooks.draw.take() {
+        c.set_draw_sink(draw);
+    }
     let created = c
         .start(Duration::from_secs(5))
         .map_err(|e| drive_refused_hint(a, verified, e))?;
@@ -517,6 +529,9 @@ pub fn run_with_output(
             _ => {}
         },
     );
+    // The task is over (done, stopped, timed out or failed): its drawings go
+    // from the overlay, and the overlay sink hides.
+    c.clear_drawings();
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();

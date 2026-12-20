@@ -8,6 +8,8 @@
 //! press #N            type #N "text"                         focus #N
 //! open "App or folder"
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
+//! box/highlight/circle/ellipse/arrow/line/stroke/pen/marker/step/label/
+//! card/text/erase/clear/answer ...       (draw lines: no input, never act)
 //! ```
 //!
 //! The brain strips bullets, backticks and `click(...)` brackets, then sends
@@ -15,11 +17,11 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Draw lines (`x-draw` in protocol/freefall-protocol.v1.json and
+//! `src/freefall/draw.py`) parse to [`Line::Draw`]: they never post input.
+//! The session hands them to the overlay when the client advertises the
+//! `draw` capability (the Windows desktop app) and acknowledges them as
+//! no-ops otherwise (the headless clients), so they are never `bad_command`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -90,6 +92,10 @@ pub enum Line {
     NoInput {
         verb: String,
     },
+    /// A draw line (`box`, `circle`, `arrow`, `highlight`, `pen`, `clear`,
+    /// ...): never posts input. The session draws it on the overlay when the
+    /// client advertises `draw`, and acknowledges it as a no-op otherwise.
+    Draw,
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -114,7 +120,11 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw)
+    }
+    /// A draw line or a Guide `point`: shown on an overlay, never acted on.
+    pub fn is_draw(&self) -> bool {
+        matches!(self, Line::Draw) || matches!(self, Line::NoInput { verb } if verb == "point")
     }
 }
 
@@ -255,6 +265,9 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();
+    if crate::ink::is_draw_verb(verb) {
+        return Ok(Line::Draw);
+    }
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }

@@ -1,10 +1,12 @@
 //! A whole client session against a scripted brain in memory, with the fake
 //! OS backends. Nothing on this machine is captured or touched.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{AxAction, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
+use freefall_client_core::ink::{Color, DrawUpdate, Drawing, Ink, Mapping as InkMapping, Shape};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
@@ -1151,4 +1153,380 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+/// A private-mode session whose client has an overlay (the `draw` capability
+/// and a drawing sink that records every update).
+fn overlay_session(
+    mode: Mode,
+    private: bool,
+) -> (Client<MemTransport>, Brain, FakeHandles, Arc<Mutex<Vec<DrawUpdate>>>) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(private.then_some(APP));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = mode;
+    cfg.overlay = true;
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    let updates: Arc<Mutex<Vec<DrawUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = updates.clone();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.set_draw_sink(Box::new(move |u| sink.lock().unwrap().push(u)));
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    (c, brain, handles, updates)
+}
+
+#[test]
+fn only_overlay_clients_advertise_the_draw_capability() {
+    let caps = |overlay: bool, sink: bool, private: bool| -> Vec<String> {
+        let (client_end, brain_end) = mem_pair();
+        let (backends, _) = fakes::backends(private.then_some(APP));
+        let mut cfg = ClientConfig::new("freefall-windows-app/0.3");
+        cfg.overlay = overlay;
+        if private {
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            };
+        }
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+        let mut c = Client::new(cfg, client_end, backends);
+        if sink {
+            c.set_draw_sink(Box::new(|_| {}));
+        }
+        c.start(Duration::from_secs(1)).unwrap();
+        brain.expect("session.create")["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        caps(false, false, false),
+        ["ax.query"],
+        "the headless CLI sends no draw"
+    );
+    assert!(
+        !caps(false, true, false).contains(&"draw".to_string()),
+        "a sink without the overlay flag is not advertised"
+    );
+    assert!(
+        !caps(true, false, false).contains(&"draw".to_string()),
+        "a client without a sink cannot render: no draw"
+    );
+    assert_eq!(caps(true, true, false), ["ax.query", "draw"]);
+    let private = caps(true, true, true);
+    assert!(
+        private.contains(&"draw".to_string()) && private.contains(&"ax.elements".to_string()),
+        "{private:?}"
+    );
+}
+
+#[test]
+fn guide_draw_lines_become_mapped_clipped_marks_and_never_post_input() {
+    let (mut c, mut brain, h, updates) = overlay_session(Mode::Guide, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let el = json!({"table": "t1", "n": 1});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": "box 100 50 200 100 color=red keep @b1", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d2", "line": "circle 640 400 80 color=#00ff00 width=6", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d3", "line": "highlight -40 0 200 100", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d4", "line": "point 50 60 \"the button\"", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d5", "line": "point #1", "frame_seq": 1, "mode": "guide", "element": el},
+            {"cmd_id": "d6", "line": "text 10 10 \"not drawn on Windows\"", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d7", "line": "click 10 10", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d8", "line": "pen 100 100 100 0 color=blue keep", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d9", "line": "clear", "frame_seq": 1, "mode": "guide"},
+        ]),
+    );
+    for i in [0, 1, 2, 3, 4, 7, 8] {
+        assert_eq!(r[i]["ok"], json!(true), "{r:?}");
+        assert_eq!(r[i]["observed"]["via"], json!("overlay"), "{r:?}");
+    }
+    assert_eq!(r[5]["ok"], json!(true), "an unsupported shape is ignored, not an error");
+    assert_eq!(r[5]["observed"]["via"], json!("noop"));
+    assert_eq!(
+        r[6]["error"],
+        json!("bad_command: guide mode never acts"),
+        "acting lines are still refused in Guide"
+    );
+    assert!(h.posted.borrow().is_empty(), "drawing never posts input");
+    assert!(h.acted.borrow().is_empty(), "drawing never acts through accessibility");
+
+    // Private-mode frame: the FakeCapture window [100,100,800,500] with its
+    // 8 px margin, region [92,92,816,516] over a 1280x800 frame.
+    let (rx, ry, rw, rh) = (92.0, 92.0, 816.0, 516.0);
+    let (sx, sy) = (rw / 1280.0, rh / 800.0);
+    let s = (sx + sy) / 2.0;
+    let at = |x: f64, y: f64| [rx + x * sx, ry + y * sy];
+    let m = InkMapping {
+        region: [rx, ry, rw, rh],
+        frame: [1280, 800],
+    };
+    let got = updates.lock().unwrap().clone();
+    assert_eq!(got.len(), 7, "six marks then a clear: {got:?}");
+    for u in &got[..6] {
+        assert!(matches!(u, DrawUpdate::Ink { mapping, .. } if *mapping == m), "{u:?}");
+    }
+    assert_eq!(got[6], DrawUpdate::Clear);
+    let mut d = Drawing::new();
+    let now = 10.0;
+
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(d.apply_update(&got[0], now));
+    let mark = &d.marks()[0];
+    assert!(
+        matches!(
+            mark.shape,
+            Shape::Rect { x, y, w, h }
+                if close(x, rx + 100.0 * sx)
+                    && close(y, ry + 50.0 * sy)
+                    && close(w, 200.0 * sx)
+                    && close(h, 100.0 * sy)
+        ),
+        "{:?}",
+        mark.shape
+    );
+    assert_eq!(mark.color, Color::new(0xff, 0x3b, 0x30, 0xff));
+    assert_eq!(mark.expires, None, "keep stays until cleared");
+    assert_eq!(mark.id.as_deref(), Some("b1"));
+    assert_eq!(mark.clip, [rx, ry, rw, rh]);
+    assert!(
+        close(mark.width, 2.5 * s),
+        "default width in points scales with the frame: {}",
+        mark.width
+    );
+
+    assert!(d.apply_update(&got[1], now));
+    let mark = d.marks().last().unwrap();
+    assert!(
+        matches!(
+            mark.shape,
+            Shape::Circle { x, y, r }
+                if close(x, rx + 640.0 * sx) && close(y, ry + 400.0 * sy) && close(r, 80.0 * s)
+        ),
+        "{:?}",
+        mark.shape
+    );
+    assert_eq!(mark.color, Color::new(0x00, 0xff, 0x00, 0xff));
+    assert!(close(mark.width, 6.0 * s), "{}", mark.width);
+    assert_eq!(mark.expires, Some(now + 6.0), "draw lines use the 6 s default");
+
+    // Clipped to the frame's bounds: the mapped left edge (rx - 40*sx) is
+    // outside the region, so the highlight starts at rx and is 160*sx wide.
+    assert!(d.apply_update(&got[2], now));
+    assert!(
+        matches!(
+            d.marks().last().unwrap().shape,
+            Shape::Highlight { x, y, w, h }
+                if close(x, rx) && close(y, ry) && close(w, 160.0 * sx) && close(h, 100.0 * sy)
+        ),
+        "{:?}",
+        d.marks().last().unwrap().shape
+    );
+
+    assert!(d.apply_update(&got[3], now));
+    assert!(
+        matches!(
+            d.marks().last().unwrap().shape,
+            Shape::Point { x, y } if close(x, at(50.0, 0.0)[0]) && close(y, at(0.0, 60.0)[1])
+        ),
+        "{:?}",
+        d.marks().last().unwrap().shape
+    );
+    // `point #1`: the element's centre (640, 315) in frame pixels.
+    assert!(d.apply_update(&got[4], now));
+    assert!(
+        matches!(
+            d.marks().last().unwrap().shape,
+            Shape::Point { x, y } if close(x, rx + 640.0 * sx) && close(y, ry + 315.0 * sy)
+        ),
+        "{:?}",
+        d.marks().last().unwrap().shape
+    );
+    assert!(d.apply_update(&got[5], now));
+    let mark = d.marks().last().unwrap();
+    let want = [[rx + 100.0 * sx, ry + 100.0 * sy], [rx + 200.0 * sx, ry + 100.0 * sy]];
+    assert!(
+        matches!(&mark.shape, Shape::Stroke { points }
+            if points.len() == 2
+                && close(points[0][0], want[0][0])
+                && close(points[0][1], want[0][1])
+                && close(points[1][0], want[1][0])
+                && close(points[1][1], want[1][1])),
+        "{:?}",
+        mark.shape
+    );
+    assert_eq!(mark.color, Color::parse("blue").unwrap());
+    assert_eq!(mark.expires, None);
+
+    assert_eq!(d.len(), 6);
+    assert!(d.apply_update(&got[6], now));
+    assert!(d.is_empty(), "clear removes every mark");
+}
+
+#[test]
+fn ink_draw_events_reach_the_overlay_with_ttl_and_clear_on_done_or_stop() {
+    let (mut c, mut brain, _h, updates) = overlay_session(Mode::Guide, false);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let full = InkMapping {
+        region: [0.0, 0.0, 1280.0, 800.0],
+        frame: [1280, 800],
+    };
+    // `inspect` (dispatch.py) and the live companion send ink.draw events.
+    brain.say(
+        "ink.draw",
+        json!({"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}, "color": "#4285ff", "ttl_ms": 1200}),
+    );
+    c.pump(T).unwrap();
+    // Unsupported shapes are ignored silently: no error, no update.
+    brain.say(
+        "ink.draw",
+        json!({"shape": "text", "params": {"x": 1, "y": 2, "text": "hi"}}),
+    );
+    c.pump(T).unwrap();
+    let got = updates.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match &got[0] {
+        DrawUpdate::Ink {
+            ink: Ink::Draw(d),
+            mapping,
+        } => {
+            assert_eq!(*mapping, full);
+            assert_eq!(
+                d.shape,
+                Shape::Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    w: 40.0,
+                    h: 20.0
+                }
+            );
+            assert_eq!(d.ttl_ms, Some(1200));
+            assert_eq!(d.color, Color::parse("#4285ff").unwrap());
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut d = Drawing::new();
+    assert!(d.apply_update(&got[0], 5.0));
+    assert_eq!(d.marks()[0].expires, Some(5.0 + 1.2), "ttl_ms sets the lifetime");
+
+    // The task is done: the overlay is cleared.
+    brain.say("task.updated", json!({"task_id": 1, "state": "done", "title": "t"}));
+    c.pump(T).unwrap();
+    assert_eq!(updates.lock().unwrap().last(), Some(&DrawUpdate::Clear));
+    assert!(d.apply_update(&DrawUpdate::Clear, 5.1) && d.is_empty());
+
+    // One Esc clears the drawings but does not stop; Esc twice stops and clears.
+    let esc = |t: f64| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    brain.say(
+        "ink.draw",
+        json!({"shape": "circle", "params": {"x": 100, "y": 100, "w": 20, "h": 20}, "ttl_ms": 900}),
+    );
+    c.pump(T).unwrap();
+    let before = updates.lock().unwrap().len();
+    assert_eq!(before, 3);
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(updates.lock().unwrap().last(), Some(&DrawUpdate::Clear));
+    assert!(!c.stopped(), "one Esc only clears");
+    brain.say(
+        "ink.draw",
+        json!({"shape": "circle", "params": {"x": 40, "y": 40, "r": 5}}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(updates.lock().unwrap().len(), 5);
+    assert_eq!(c.on_user_event(esc(1.5)).unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+    assert_eq!(updates.lock().unwrap().last(), Some(&DrawUpdate::Clear));
+    assert_eq!(updates.lock().unwrap().len(), 6);
+}
+
+#[test]
+fn label_paused_and_clear_drawings_clear_the_overlay() {
+    let (mut c, mut brain, _h, updates) = overlay_session(Mode::Guide, false);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    brain.say(
+        "ink.draw",
+        json!({"shape": "rect", "params": {"x": 1, "y": 1, "w": 9, "h": 9}}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(updates.lock().unwrap().len(), 1);
+    // The runner calls clear_drawings when the task ends or times out.
+    c.clear_drawings();
+    assert_eq!(updates.lock().unwrap().last(), Some(&DrawUpdate::Clear));
+    assert_eq!(updates.lock().unwrap().len(), 2);
+    c.clear_drawings();
+    assert_eq!(
+        updates.lock().unwrap().len(),
+        2,
+        "nothing to clear: no duplicate update"
+    );
+
+    brain.say(
+        "ink.draw",
+        json!({"shape": "rect", "params": {"x": 1, "y": 1, "w": 9, "h": 9}}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(updates.lock().unwrap().len(), 3);
+    brain.say("computer.label.updated", json!({"label": "Paused"}));
+    c.pump(T).unwrap();
+    assert_eq!(updates.lock().unwrap().last(), Some(&DrawUpdate::Clear));
+    assert_eq!(updates.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn headless_clients_accept_draw_lines_and_ink_events_as_no_ops() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": "box 10 20 30 40 color=red keep @b1", "frame_seq": 1, "mode": "guide"},
+            {"cmd_id": "d2", "line": "circle 100 100 50", "frame_seq": 1},
+            {"cmd_id": "d3", "line": "highlight 1 2 3 4", "frame_seq": 1},
+            {"cmd_id": "d4", "line": "arrow 1 2 30 40", "frame_seq": 1},
+            {"cmd_id": "d5", "line": "clear", "frame_seq": 1},
+            {"cmd_id": "d6", "line": "step 1 20 20 \"Open\""},
+            {"cmd_id": "d7", "line": "text 10 10 \"hi\" color=red"},
+            {"cmd_id": "d8", "line": "point 50 60 \"here\""},
+            {"cmd_id": "d9", "line": "point #1", "element": {"table": "t1", "n": 1}},
+            {"cmd_id": "d10", "line": "text 5 5 \"hi\"", "frame_seq": 99},
+        ]),
+    );
+    for res in &r {
+        assert_eq!(res["ok"], json!(true), "{res}");
+        assert_eq!(res["observed"]["via"], json!("noop"), "{res}");
+        assert!(res.get("error").is_none(), "{res}");
+    }
+    brain.say(
+        "ink.draw",
+        json!({"shape": "rect", "params": {"x": 10, "y": 10, "w": 40, "h": 20}}),
+    );
+    c.pump(T).unwrap();
+    assert!(h.posted.borrow().is_empty(), "nothing posted");
+    assert!(h.acted.borrow().is_empty(), "nothing acted on");
 }
