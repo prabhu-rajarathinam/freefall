@@ -373,7 +373,7 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         "still lists Freefall after uninstall",
         "is still there after uninstall",
         "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
-        r'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+        r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run",
         r"the launch-at-login value HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Freefall is still there after uninstall",
     ):
         assert needle in CHECK, needle

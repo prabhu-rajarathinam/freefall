@@ -57,9 +57,7 @@ def squircle_mask() -> Image.Image:
     g = geometry()
     mask = Image.new("L", (MASTER, MASTER), 0)
     x0 = g["inset"]
-    ImageDraw.Draw(mask).rounded_rectangle(
-        [x0, x0, MASTER - x0, MASTER - x0], radius=g["radius"], fill=255
-    )
+    ImageDraw.Draw(mask).rounded_rectangle([x0, x0, MASTER - x0, MASTER - x0], radius=g["radius"], fill=255)
     return mask
 
 
