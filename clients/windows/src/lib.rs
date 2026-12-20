@@ -176,7 +176,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
 fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
-        user_events: Box::new(Vec::new()),
+        user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         mic: None,

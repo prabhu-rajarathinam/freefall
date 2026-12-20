@@ -885,11 +885,19 @@ fn run_live<T: Transport>(
         result = Err(e);
     }
     // We sent live.stop: read the brain's live.state off (and the last words)
-    // so the caller and the window see Live end. Esc twice leaves the socket
-    // closing and does not wait.
-    if asked && !c.stopped() && result.is_ok() {
-        let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline && !c.stopped() {
+    // so the caller and the window see Live end. Esc twice sent the input NACK
+    // instead: read the brain's answer for a moment too, so it receives the
+    // NACK before the socket closes (a close with unread frames can reset it).
+    let waiting_on = if asked && !c.stopped() && result.is_ok() {
+        Some(Duration::from_millis(800))
+    } else if c.stopped() && result.is_ok() {
+        Some(Duration::from_millis(500))
+    } else {
+        None
+    };
+    if let Some(wait) = waiting_on {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
             match c.pump(Duration::from_millis(10)) {
                 Ok(Some(BrainEvent::LiveState(s))) => {
                     if let Some(listener) = hooks.on_live.as_mut() {
