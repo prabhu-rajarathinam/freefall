@@ -22,9 +22,11 @@ cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows-app
 
 The decision code (modes, the Drive rule, hotkey parsing, settings and key
 redaction, status text, push-to-talk states, the brain plan, the task
-session) is OS-neutral and tested on any OS; the Win32 window (`src/ui.rs`)
-compiles on Windows only. On other OSes the binary says it is a Windows app.
-A second start shows the running app's window instead of starting another.
+session, and the Guide ink model of `src/overlay.rs`) is OS-neutral and
+tested on any OS; the Win32 windows (`src/ui.rs` and the overlay window in
+`src/overlay.rs`) compile on Windows only. On other OSes the binary says it is
+a Windows app. A second start shows the running app's window instead of
+starting another.
 
 ## What it does
 
@@ -161,6 +163,55 @@ or fails, the log says why once and the app keeps running. The module is
 `src/speech.rs`; the Windows voice needs a desktop session with an audio
 output device.
 
+## Overlay / Guide drawing
+
+`src/overlay.rs` has the companion overlay's ink: the pure, OS-neutral model
+and the Windows window that shows it. **The window and model are built and
+tested, but they are not wired into the app yet**: `ui.rs` and `session.rs`
+do not feed it, the app does not yet advertise the `draw` capability or send
+`draw.event`, so nothing is drawn on screen by the app as shipped.
+
+- **What is drawn:** a point marker ring, circle, straight arrow, rectangle
+  box, highlight (translucent rectangle with outline), line, and pen, marker or
+  stroke polylines, plus `clear`. The pure model maps frame pixels to screen
+  physical pixels (`Mapping`: the frame's screen region in physical pixels and
+  the frame size), clips every shape to the frame's bounds, and gives each mark
+  a lifetime: 6 s by default (the macOS app's Guide ink time) fading over the
+  last 0.8 s, `ttl_ms` from an `ink.draw` event, or `keep` until cleared. At
+  most 24 marks are on screen (the oldest goes first), and a drawing with the
+  same `@id` replaces the earlier one. All of this is unit-tested on any OS.
+- **Wire formats parsed:** one `ink.draw` brain event (`parse_ink`: the
+  protocol's `InkDraw` schema, `circle`, `rect`, `arrow`, `line`, `clear`,
+  with `color` and `ttl_ms`, plus the `point`, `box`/`highlight` and
+  `pen`/`marker`/`stroke` params the model supports; `text` is refused) and
+  one draw line of the protocol's `x-draw` set
+  (`parse_draw_line`, as the brain's `draw.py` writes it: `box`, `highlight`,
+  `circle`, `arrow`, `line`, `stroke`, `pen`, `marker`, `point`, `clear`,
+  with `color=`, `width=`, `keep`, `@id`). Unknown, malformed and unsupported
+  shapes are errors the caller ignores. Text, labels, cards, numbered steps,
+  answer cards, `erase`, `#N` element placement and `draw.visible` (marks in
+  the frames sent to the brain) are not implemented.
+- **The window:** a topmost, layered, click-through, no-activate tool window
+  over the virtual screen, per-monitor DPI aware, never taking focus or input
+  (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+  WS_EX_TOPMOST`, `SW_SHOWNOACTIVATE`, `HTTRANSPARENT`, `MA_NOACTIVATE`). It
+  draws with GDI+ into a 32-bit premultiplied ARGB DIB section and presents
+  it with `UpdateLayeredWindow`, fading with a `WM_TIMER` on its own window
+  (dispatched by the app's existing message loop) and hiding itself when
+  nothing is left. `Overlay::new()` returns a reason when the window or GDI+
+  cannot be created; the app keeps running without it. `Overlay` lives on the
+  UI thread only (not `Send`); the pure model types are plain `Send` data.
+- **To enable it when wiring:** build a `Drawing` with `Drawing::add` from a
+  parsed `Ink`, the frame's `Mapping` (region in physical pixels, frame size)
+  and `overlay.now()`, then call `overlay.apply(&drawing)` (it shows itself
+  when there are live marks) and `overlay.clear()` when a task ends or the
+  user dismisses the drawings. The overlay covers the whole virtual screen
+  with one DIB, redrawn on each fade frame.
+- **Smoke tests:** two ignored tests (`cargo test -p freefall-windows-app --
+  --ignored`) open the real window for a moment on a desktop and check its
+  styles, that clicks pass through, and that a TTL drawing fades and hides
+  itself. They never move the pointer or send input.
+
 ## Still missing compared with the macOS app
 
 - Live mode. Spoken replies use the Windows built-in voice only: there is no
@@ -172,8 +223,11 @@ output device.
   no, quit and close always ask), and sending `confirmations: false` to a
   brain the app started when the user turns them off. Today the setting is
   kept but every confirmation is denied.
+- Follow-up turns in one session (each Send is one session, as the CLI's
+  `--text`), task history, wiring the on-screen overlay for Guide mode into
+  the task session and window (the overlay module itself is built; see
+  "Overlay / Guide drawing"), an app icon of its own (the stock application
+  icon is used), code signing, and Private-mode app picking from a list.
 - A local speech models picker in the app (the Settings field passes any
   `FREEFALL_STT` value to the brain; local models are configured in the
-  brain, not picked here), task history, the on-screen overlay for Guide
-  mode, an app icon of its own (the stock application icon is used), code
-  signing, and Private-mode app picking from a list.
+  brain, not picked here).

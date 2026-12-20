@@ -8,14 +8,16 @@
 //! Everything that decides something is OS-neutral and tested on any OS:
 //! [`mode`] (which modes, the Drive rule), [`hotkey`], [`settings`] (and key
 //! redaction), [`credentials`], [`login`], [`status`], [`voice`], [`speech`],
-//! [`brain`] and [`session`]. The `ui` module is the Win32 window and is
-//! compiled on Windows only.
+//! [`brain`], [`session`] and the Guide ink model of [`overlay`]. The `ui`
+//! module is the Win32 window and is compiled on Windows only, as is the
+//! overlay window behind [`overlay::Overlay`].
 
 pub mod brain;
 pub mod credentials;
 pub mod hotkey;
 pub mod login;
 pub mod mode;
+pub mod overlay;
 pub mod session;
 pub mod settings;
 pub mod speech;
