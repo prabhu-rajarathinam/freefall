@@ -35,7 +35,7 @@ use freefall_client_core::protocol::{ConfirmRequest, Mode};
 use freefall_client_core::runner::{
     self, Args, FAKE_TARGET, LiveListener, LiveRunHooks, MicStart, RunHooks, VoiceStart, WaitEnter,
 };
-use freefall_client_core::session::{ConfirmAsk, UserMonitor, VoiceSink};
+use freefall_client_core::session::{ConfirmAsk, UserMonitor};
 use freefall_client_core::{fakes, safety::UserEvent};
 
 use crate::confirm;
@@ -403,7 +403,8 @@ fn default_mic() -> Option<MicStart> {
 #[cfg(windows)]
 fn default_voice() -> Option<VoiceStart> {
     Some(Box::new(|| {
-        Ok(Box::new(freefall_windows::win::audio_out::Speaker::start()?) as Box<dyn VoiceSink>)
+        Ok(Box::new(freefall_windows::win::audio_out::Speaker::start()?)
+            as Box<dyn freefall_client_core::session::VoiceSink>)
     }))
 }
 
@@ -545,6 +546,7 @@ fn stoppable(start: Option<StartMonitor>, stop: Arc<AtomicBool>, send: impl Fn(E
 mod tests {
     use super::*;
     use freefall_client_core::protocol::LiveSpeaker;
+    use freefall_client_core::session::VoiceSink;
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, channel};
 
