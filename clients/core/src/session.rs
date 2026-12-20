@@ -127,6 +127,8 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    /// Audio chunks sent so far (their own sequence, apart from frames).
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -164,6 +166,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -298,6 +301,26 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// One chunk of the user's spoken request: PCM16, 24 kHz, mono
+    /// (`voice`). Only inside a session; the brain transcribes the recording
+    /// at [`Client::end_audio`].
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.session.is_none() {
+            return Err("no session: audio is sent only after session.created".into());
+        }
+        if pcm.len() % 2 != 0 {
+            return Err("audio chunk with an odd number of bytes is not PCM16".into());
+        }
+        self.audio_seq += 1;
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm);
+        self.t.send_binary(frame)
+    }
+
+    /// The recording is over: the brain transcribes it and starts the task.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -800,6 +823,41 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_goes_only_into_a_session_with_its_own_sequence() {
+        use crate::transport::mem_pair;
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, crate::fakes::backends(None).0);
+        assert!(c.send_audio(&[0, 0]).unwrap_err().contains("no session"));
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _create = brain.recv(Duration::from_secs(1)).unwrap();
+        assert!(c.send_audio(&[1, 2, 3]).unwrap_err().contains("odd"));
+        c.send_audio(&[1, 2]).unwrap();
+        c.send_audio(&[3, 4, 5, 6]).unwrap();
+        c.end_audio().unwrap();
+        let mut got = Vec::new();
+        while let Ok(Some(m)) = brain.recv(Duration::from_millis(100)) {
+            got.push(m);
+        }
+        let audio: Vec<(u32, Vec<u8>)> = got
+            .iter()
+            .filter_map(|m| match m {
+                Incoming::Binary(b) => {
+                    let (kind, _, seq, payload) = media::decode(b).unwrap();
+                    assert_eq!(kind, MediaKind::AudioIn);
+                    Some((seq, payload.to_vec()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audio, [(1, vec![1, 2]), (2, vec![3, 4, 5, 6])]);
+        assert!(matches!(got.last(), Some(Incoming::Text(t)) if t.contains("\"input.audio.end\"")));
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

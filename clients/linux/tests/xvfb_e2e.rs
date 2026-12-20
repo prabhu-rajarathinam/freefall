@@ -219,6 +219,8 @@ fn xvfb_end_to_end() {
         let args = Args {
             brain: format!("ws://127.0.0.1:{port}/v1/session"),
             text: Some("show me a dry run".into()),
+            voice: false,
+            voice_file: None,
             mode: Mode::DryRun,
             private: Some("freefall-fixture".into()),
             fake: false,
@@ -233,6 +235,8 @@ fn xvfb_end_to_end() {
             // Xvfb: a virtual screen, nothing of this computer.
             consent: None,
             owner_token: None,
+            mic: None,
+            enter: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

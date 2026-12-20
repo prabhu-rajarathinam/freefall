@@ -5,7 +5,7 @@ backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..." | --voice | --voice-file WAV]
                  [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
@@ -28,10 +28,27 @@ them before sharing that list.
 Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
-is done, when you stopped it with Esc twice, or when there was no `--text`
-(a connection check); 1 when the brain stopped the task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
-`--text`. The Linux client (`freefall-linux`) shares this runner.
+is done, when you stopped it with Esc twice, or when there was no request
+(a connection check); 1 when the brain stopped the task or could not
+transcribe the speech, `--seconds` ran out first or the run failed (no brain,
+for one), with the reason on stderr; 2 for bad arguments, including a blank
+`--text` or more than one of `--text`, `--voice` and `--voice-file`. The Linux
+client (`freefall-linux`) shares this runner.
+
+Speak instead of typing: `--voice` records from the default recording device
+(WASAPI, shared mode) after you accepted the recipients, prints `Listening:
+speak now, press Enter to stop...` and stops at Enter; it needs a terminal.
+`--voice-file WAV` sends a 16-bit PCM WAV file (mono or more channels, any
+sample rate) instead. Either way the audio goes to the brain as 24 kHz PCM16
+and the brain sends it to the speech-to-text service the recipients question
+named; the run prints `voice: sent N ms of audio`, then `heard: <transcript>`.
+The bundled brain runs with `--only-named-hosted`, so speech-to-text is off
+until you name one: set `FREEFALL_STT` in the shell (for example
+`$env:FREEFALL_STT = "openai:gpt-4o-mini-transcribe"` with `OPENAI_API_KEY` set) or `stt` in its
+config; otherwise the brain answers with its own error and the run exits 1.
+`--fake` never opens the microphone or asks; `--fake --voice-file` sends the
+file. If Windows blocks the microphone, turn on "Let desktop apps access your
+microphone" in Settings > Privacy & security > Microphone.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under
@@ -55,6 +72,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
+| Microphone (`--voice`) | `IMMDeviceEnumerator` default capture endpoint (eCapture, eConsole), shared-mode `IAudioClient` on its mix format (float 32 or PCM 16/24/32 bit, any rate and channels), `IAudioCaptureClient` polled every 10 ms on its own thread with its own COM apartment; opened after the recipients yes, closed at Enter | core `voice.rs` (decode, downmix, resample to 24 kHz, 30 ms chunks) |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
@@ -70,11 +88,11 @@ window first, or close the terminal running `freefall-windows`. The client
 says so before the first frame.
 
 Drive mode moves the real mouse and types real keys. A real `--mode drive`
-run with `--text` first asks you to type `drive` and press Enter in the
+run with a request (`--text`, `--voice` or `--voice-file`) first asks you to type `drive` and press Enter in the
 terminal, before it connects: the brain never hears a Drive consent that was
 not typed. `--yes` accepts the recipients only and the answer is not kept, so
 every such run asks again; then, like any real run, it names the recipients
-and waits for Enter before the first frame. A run without `--text` only
+and waits for Enter before the first frame. A run without a request only
 checks the connection: it asks nothing, claims no Drive and sends no frame.
 `--fake` runs post nothing and do not ask. A brain this client started itself
 (run without `--brain`) grants Drive to that run, as the Mac app does; the

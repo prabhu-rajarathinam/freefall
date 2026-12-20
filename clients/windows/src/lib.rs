@@ -15,6 +15,9 @@
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
+//! - microphone (`--voice`): WASAPI shared-mode capture from the default
+//!   recording device, only while the user records; converted to the
+//!   brain's 24 kHz PCM16 by the core's `voice` module (`win::audio`).
 //!
 //! Everything that decides something is OS-neutral and tested on any OS.
 //! The `win` module only calls the Windows APIs and is compiled on Windows
@@ -48,11 +51,16 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let mic = if a.voice {
+        " The microphone records from now until you press Enter; the recording goes to the brain for speech-to-text."
+    } else {
+        ""
+    };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         click another window first, or close this terminal to stop.{mic}",
         a.brain
     )
 }
@@ -97,10 +105,10 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         ..a.clone()
     };
     let owner_token = ensured.owner_token;
-    // A run without --text only checks the connection: no capture backend,
-    // no input hooks; the fake ones stand in and no frame is sent. It still
-    // proves the token of the brain this run started.
-    let result = if a.text.is_none() {
+    // A run without a request only checks the connection: no capture
+    // backend, no input hooks, no microphone; the fake ones stand in and no
+    // frame is sent. It still proves the token of the brain this run started.
+    let result = if !a.has_request() {
         let backends = fakes::backends(None).0;
         let hooks = RunHooks {
             owner_token,
@@ -144,6 +152,9 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        // Opened only for --voice, after the recipients yes, until Enter.
+        mic: Some(Box::new(win::audio::start)),
+        enter: runner::terminal_enter(),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -155,6 +166,8 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        mic: None,
+        enter: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -180,6 +193,9 @@ mod tests {
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+        assert!(!disclosure(&full).contains("microphone"));
+        let voice = runner::parse_args(&["--voice".to_string()]).unwrap();
+        assert!(disclosure(&voice).contains("microphone records from now until you press Enter"));
     }
 
     #[test]

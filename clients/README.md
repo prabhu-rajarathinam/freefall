@@ -35,20 +35,31 @@ Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (moves the real mouse and types real keys;
 Windows client only for now: the Linux binary refuses it until its backends
-have run this flow on a real desktop). A real drive run with `--text` asks
+have run this flow on a real desktop). A real drive run with a request asks
 you to type `drive` in the terminal before it connects, on every run:
 `--yes` answers the recipients question only, and the answer is not kept.
 Then, like any real run, it names the recipients and waits for Enter before
 the first frame. `--fake` runs post nothing and do not ask; a run without
-`--text` only checks the connection and claims no Drive. A brain started by
+a request only checks the connection and claims no Drive. A brain started by
 hand grants Drive only when its config sets `drive_allowed = true`.
+
+A request is typed (`--text TEXT`), spoken (`--voice`: the microphone
+records until you press Enter in the terminal; Windows client only) or read
+from a 16-bit PCM WAV file, mono or more channels, any sample rate
+(`--voice-file WAV`). Use one of them. Speech goes to the brain as 24 kHz
+PCM16 in 30 ms chunks, then `input.audio.end`; the brain transcribes it with
+its speech-to-text and the run prints `heard: <transcript>`. The microphone
+opens only after the recipients yes and closes at Enter. `--fake` never opens
+the microphone or asks; `--fake --voice-file` sends the file.
 
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--max-width N]
+freefall-linux [--brain URL] [--text TEXT | --voice-file WAV] [--mode dry-run|background|guide]
+               [--private NAME|pid:N] [--max-width N]
 ```
+
+`--voice` is refused (no microphone backend yet); `--voice-file` works.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
@@ -116,13 +127,15 @@ the screen, text or audio to, from its `session.created`; a job an older brain
 does not report is printed as "an unknown service". `Freefall.AppImage brain`
 and `freefall-brain.cmd` run by hand do not add the flag.
 
-Consent before the first frame: a run without `--text` connects, prints
+Consent before the first frame: a run without a request (`--text`,
+`--voice`, `--voice-file`) connects, prints
 "connected, no screen sent" and exits. It sends no frame, and the client
 builds no screen or input backend for it (on Wayland no screen-share dialog).
-A real run with `--text` names those hosted services, and the brain itself
+A real run with a request names those hosted services (for speech, the
+speech-to-text service too), and the brain itself
 when `--brain` is on another machine, then waits for Enter before its first
-frame (`--yes` accepts without asking; no terminal and no `--yes` sends no
-frame). What is shared and how to stop is printed after the yes. The yes is
+frame and any audio (`--yes` accepts without asking; no terminal and no
+`--yes` sends no frame). What is shared and how to stop is printed after the yes. The yes is
 kept per recipient in `~/.freefall/client-consent.json`
 (`%USERPROFILE%\.freefall` on Windows), and a run that names a service not
 accepted yet asks again, as the Mac app's disclosure does. `--fake` runs send

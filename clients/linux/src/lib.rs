@@ -157,6 +157,9 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token: None,
+        // No microphone backend: --voice is refused before this.
+        mic: None,
+        enter: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -197,11 +200,16 @@ pub fn main() -> i32 {
         eprintln!("{}", runner::LINUX_NO_DRIVE);
         return 2;
     }
+    if a.voice {
+        // No microphone backend here; --voice-file works.
+        eprintln!("{}", runner::NO_MIC);
+        return 2;
+    }
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
+    // A run without a request only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
     // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    let result = if a.fake || !a.has_request() {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
