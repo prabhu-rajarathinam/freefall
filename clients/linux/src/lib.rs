@@ -191,6 +191,12 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if a.mode == Mode::Drive {
+        // Refused before any backend is built: on Wayland the real backends
+        // would open the Remote Desktop dialog first.
+        eprintln!("{}", runner::LINUX_NO_DRIVE);
+        return 2;
+    }
     let print = |line: String| println!("{line}");
     // A run without --text only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
