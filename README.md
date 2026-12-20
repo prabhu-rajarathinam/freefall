@@ -24,7 +24,7 @@ Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Lin
 
 ## Install
 
-Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest). The Windows preview app also has a click-through status HUD (Listening / Proceeding / Speaking / Listening only) and a "listening only" mode in Live that keeps transcribing without acting; Live listens to the microphone only (never speaker loopback, no echo cancellation).
+Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest). The Windows preview app also has a small floating, draggable status HUD (Listening / Proceeding / Speaking / Listening only), minimizes its window when Live starts, and a "listening only" mode in Live that keeps transcribing without acting; Live listens to the microphone only (never speaker loopback, no echo cancellation).
 
 <p>
   <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>

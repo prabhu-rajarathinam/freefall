@@ -41,12 +41,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDI_APPLICATION, IDNO, IDOK, IDYES, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
     MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_PARENTNOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SPI_GETWORKAREA, SW_HIDE, SW_MINIMIZE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_PARENTNOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_TIMER,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_GROUP, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1458,6 +1458,16 @@ fn start_live(app: &mut App) {
             app.clear_overlay();
             if app.mode == Mode::Guide {
                 app.show_overlay();
+            }
+            // Live runs in the background: get the task window out of the way
+            // when it was on screen. The floating HUD shows Listening /
+            // Proceeding / Speaking; the tray "Show Freefall" or the taskbar
+            // brings the window back.
+            // SAFETY: queries and minimises our own window.
+            unsafe {
+                if IsWindowVisible(app.hwnd).as_bool() {
+                    let _ = ShowWindow(app.hwnd, SW_MINIMIZE);
+                }
             }
         }
         Err(e) => {

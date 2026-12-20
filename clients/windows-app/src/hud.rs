@@ -3,17 +3,20 @@
 //! Freefall is doing right now.
 //!
 //! The state machine ([`HudModel`], [`HudState`]) is OS-neutral and tested on
-//! any OS. The Windows window ([`Hud`]) is a layered, no-activate tool window
-//! with the same guarantees as the Guide overlay: `WS_EX_LAYERED |
-//! WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`,
-//! shown with `SW_SHOWNOACTIVATE`, `HTTRANSPARENT` on `WM_NCHITTEST`, and
-//! `MA_NOACTIVATE` on `WM_MOUSEACTIVATE`. It never takes focus, never receives
-//! a click or a key, and has no taskbar entry. It draws with GDI+ into a
-//! premultiplied ARGB DIB section (the overlay's technique) and presents it
-//! with `UpdateLayeredWindow`; a `WM_TIMER` on its own window (about 80 ms,
-//! dispatched by the app's existing message loop, and only while it is shown)
-//! advances the animation. Hiding the HUD stops the timer; dropping it
-//! destroys the window and releases every handle.
+//! any OS. The Windows window ([`Hud`]) is a small floating, layered,
+//! no-activate tool window: `WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+//! WS_EX_NOACTIVATE | WS_EX_TOPMOST`, shown with `SW_SHOWNOACTIVATE` and
+//! `MA_NOACTIVATE` on `WM_MOUSEACTIVATE`. `WM_NCHITTEST` answers `HTCAPTION`,
+//! so the pill can be dragged anywhere with the mouse without being activated
+//! or taking focus; it has no taskbar entry. Its position starts at the
+//! bottom-centre of the primary work area, and once dragged it stays where
+//! the user put it (clamped to the work area) for the rest of the run. It
+//! draws with GDI+ into a premultiplied ARGB DIB section (the overlay's
+//! technique) and presents it with `UpdateLayeredWindow`; a `WM_TIMER` on its
+//! own window (40 ms, 25 frames a second, dispatched by the app's existing
+//! message loop, and only while it is shown) advances the animation. Hiding
+//! the HUD stops the timer; dropping it destroys the window and releases
+//! every handle.
 
 /// Scale a `0xAARRGGBB` colour's alpha by `alpha` (clamped to 0..=1).
 fn argb(color: u32, alpha: f32) -> u32 {
@@ -164,12 +167,12 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST,
-        KillTimer, MA_NOACTIVATE, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-        WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
+        HWND_TOPMOST, KillTimer, MA_NOACTIVATE, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -177,13 +180,14 @@ mod imp {
 
     const HUD_CLASS: PCWSTR = w!("FreefallHud");
     const TIMER_ID: usize = 0xF1;
-    /// Animation timer: about 12.5 frames a second (60-100 ms requested).
-    const TICK_MS: u32 = 80;
-    /// Base pill size at 96 DPI; scaled by the system DPI.
-    const BASE_W: f32 = 280.0;
-    const BASE_H: f32 = 46.0;
+    /// Animation timer: 25 frames a second.
+    const TICK_MS: u32 = 40;
+    /// Base pill size at 96 DPI; scaled by the system DPI. Small on purpose:
+    /// a floating indicator, not a panel.
+    const BASE_W: f32 = 216.0;
+    const BASE_H: f32 = 40.0;
     /// Gap between the pill and the bottom of the work area (taskbar).
-    const BASE_MARGIN: f32 = 20.0;
+    const BASE_MARGIN: f32 = 24.0;
     /// `PixelFormat32bppPARGB` (gdipluspixelformats.h).
     const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
     /// The pill fill: translucent dark, premultiplied by GDI+ on the PARGB surface.
@@ -211,12 +215,15 @@ mod imp {
         shown: bool,
         timer: bool,
         frame: u64,
+        /// Where the user dragged the pill, in physical screen pixels; None:
+        /// the starting spot at the bottom-centre of the work area.
+        user_pos: Option<(i32, i32)>,
         error: Option<String>,
     }
 
     impl Hud {
-        /// Creates the HUD window hidden: layered, click-through, no-activate
-        /// tool window, topmost, sized and positioned for the primary monitor.
+        /// Creates the HUD window hidden: a small layered, no-activate,
+        /// draggable tool window, topmost, sized for the primary monitor.
         /// Fails with a reason when Windows or GDI+ cannot provide it; the app
         /// keeps running without a HUD.
         pub fn new() -> Result<Hud, String> {
@@ -255,7 +262,7 @@ mod imp {
                 let width = (BASE_W * scale).round() as i32;
                 let height = (BASE_H * scale).round() as i32;
                 let hwnd = match CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                     HUD_CLASS,
                     w!("Freefall HUD"),
                     WS_POPUP,
@@ -296,6 +303,7 @@ mod imp {
                     shown: false,
                     timer: false,
                     frame: 0,
+                    user_pos: None,
                     error: None,
                 });
                 // SAFETY: `state` is boxed, so its address stays put; `Drop`
@@ -456,8 +464,43 @@ mod imp {
             self.shown = false;
         }
 
+        /// The primary monitor's work area (above the taskbar), with a
+        /// fallback when the call fails.
+        fn work_area(&self) -> (i32, i32, i32, i32) {
+            // SAFETY: reads the work area; stays zero when the call fails.
+            let mut area = RECT::default();
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some(&mut area as *mut RECT as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+                .is_ok()
+            };
+            if ok && area.right > area.left && area.bottom > area.top {
+                (area.left, area.top, area.right, area.bottom)
+            } else {
+                (0, 0, 1280, 720)
+            }
+        }
+
+        /// Where to present the pill: where the user dragged it (clamped so
+        /// it stays reachable on this monitor), or the bottom-centre of the
+        /// work area.
+        fn position(&self) -> (i32, i32) {
+            let (left, top, right, bottom) = self.work_area();
+            if let Some((x, y)) = self.user_pos {
+                return (
+                    x.clamp(left, (right - self.width).max(left)),
+                    y.clamp(top, (bottom - self.height).max(top)),
+                );
+            }
+            self.bottom_center()
+        }
+
         fn show_window(&mut self) {
-            let (x, y) = self.bottom_center();
+            let (x, y) = self.position();
             // SAFETY: our own window; shown without activation, topmost.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -476,22 +519,7 @@ mod imp {
 
         /// Bottom-centre of the primary monitor's work area (above the taskbar).
         fn bottom_center(&self) -> (i32, i32) {
-            // SAFETY: reads the work area; stays zero when the call fails.
-            let mut area = RECT::default();
-            let ok = unsafe {
-                SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    Some(&mut area as *mut RECT as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok()
-            };
-            let (left, top, right, bottom) = if ok && area.right > area.left && area.bottom > area.top {
-                (area.left, area.top, area.right, area.bottom)
-            } else {
-                (0, 0, 1280, 720)
-            };
+            let (left, top, right, bottom) = self.work_area();
             let margin = (BASE_MARGIN * self.scale).round() as i32;
             (
                 left + ((right - left) - self.width).max(0) / 2,
@@ -532,7 +560,7 @@ mod imp {
             unsafe {
                 render(surface, self.state, self.frame, self.scale)?;
             }
-            let (x, y) = self.bottom_center();
+            let (x, y) = self.position();
             let dst = POINT { x, y };
             let size = SIZE {
                 cx: surface.width,
@@ -577,12 +605,27 @@ mod imp {
         }
     }
 
-    /// The HUD's window procedure: click-through, never activates, never
-    /// closes, never posts a quit. `WM_TIMER` advances the animation.
+    /// The HUD's window procedure: draggable (caption hit test, no activate),
+    /// never closes, never posts a quit. `WM_TIMER` advances the animation;
+    /// `WM_EXITSIZEMOVE` remembers where the user dropped the pill.
     unsafe extern "system" fn hud_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
-            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_NCHITTEST => LRESULT(HTCAPTION as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_EXITSIZEMOVE => {
+                // SAFETY: the pointer is our boxed state, set for the
+                // window's whole life and cleared before it is freed.
+                unsafe {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                    if !ptr.is_null() {
+                        let mut rect = RECT::default();
+                        if GetWindowRect(hwnd, &mut rect).is_ok() {
+                            (*ptr).user_pos = Some((rect.left, rect.top));
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_CLOSE | WM_DESTROY => LRESULT(0),
             WM_TIMER => {
@@ -834,7 +877,7 @@ mod imp {
         use windows::Win32::Foundation::WPARAM;
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GWL_EXSTYLE, GetWindowRect, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
-            TranslateMessage,
+            TranslateMessage, WS_EX_TRANSPARENT,
         };
 
         #[test]
@@ -902,11 +945,12 @@ mod imp {
             // SAFETY: queries on our own window.
             unsafe {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                let want = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST).0;
+                let want = (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST).0;
                 assert_eq!(ex & want, want, "extended styles {ex:#x}");
+                assert_eq!(ex & WS_EX_TRANSPARENT.0, 0, "draggable, not click-through");
                 assert!(!IsWindowVisible(hwnd).as_bool(), "created hidden");
                 let hit = SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(LPARAM(0))).0;
-                assert_eq!(hit, HTTRANSPARENT as isize, "clicks pass through");
+                assert_eq!(hit, HTCAPTION as isize, "draggable by the pill");
             }
             hud.set(HudState::Listening);
             assert!(hud.is_visible());
@@ -918,7 +962,7 @@ mod imp {
                 assert!(IsWindowVisible(hwnd).as_bool());
                 let mut rect = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rect);
-                assert!(rect.right - rect.left >= 280 && rect.bottom - rect.top >= 46);
+                assert!(rect.right - rect.left >= 216 && rect.bottom - rect.top >= 40);
                 let deadline = Instant::now() + Duration::from_millis(250);
                 while Instant::now() < deadline {
                     let mut msg = MSG::default();
